@@ -199,7 +199,7 @@ local Window = WindUI:CreateWindow({
     HideSearchBar = true,
     Resizable = true,
     SideBarWidth = 155,
-    ToggleKey = Enum.KeyCode.RightControl,
+    ToggleKey = Enum.KeyCode.K,
     OpenButton = {
         Title = "RZO",
         Icon = "swords",
@@ -229,11 +229,17 @@ local function applyOpenButtonState(enabled)
 end
 applyOpenButtonState(Config.ShowToggleIcon)
 
+-- Connection Storage for Clean Lifecycle
+local Connections = {}
+local PropertyLocks = {}
+
 -- Menu Open/Close State & Mouse Unlocker (frees cursor only while UI is open)
 local isMenuOpen = true
+local currentToggleKey = Enum.KeyCode.K
 local modalGui = nil
 local modalBtn = nil
 local settingMouseState = false
+local lastHookChangeTime = 0
 
 do
     local ok, pGui = pcall(function()
@@ -249,11 +255,13 @@ do
 
         modalBtn = Instance.new("TextButton")
         modalBtn.Name = "ModalAnchor"
-        modalBtn.Size = UDim2.fromOffset(0, 0)
+        modalBtn.Size = UDim2.fromOffset(1, 1)
+        modalBtn.Position = UDim2.fromOffset(-10, -10)
         modalBtn.BackgroundTransparency = 1
         modalBtn.Text = ""
         modalBtn.Selectable = false
         modalBtn.Active = false
+        modalBtn.Visible = true
         modalBtn.Modal = true
         modalBtn.Parent = modalGui
 
@@ -261,27 +269,67 @@ do
     end
 end
 
+local function applyMouseUnlock()
+    if not isMenuOpen then return end
+    settingMouseState = true
+    pcall(function()
+        UserInputService.MouseIconEnabled = true
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+    end)
+    settingMouseState = false
+end
+
 local function setMenuOpenState(open)
     isMenuOpen = open
-    if modalBtn then modalBtn.Modal = open end
-    if modalGui then modalGui.Enabled = open end
+    lastHookChangeTime = os.clock()
+    if modalBtn then
+        modalBtn.Visible = open
+        modalBtn.Modal = open
+    end
+    if modalGui then
+        modalGui.Enabled = open
+    end
     if open then
-        settingMouseState = true
-        pcall(function()
-            UserInputService.MouseIconEnabled = true
-            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
-        end)
-        settingMouseState = false
+        applyMouseUnlock()
+        task.defer(applyMouseUnlock)
     end
 end
 
-local hasWindowHooks = pcall(function()
+local function readWindUIOpenState()
+    local closedFlag = type(Window) == "table" and rawget(Window, "Closed")
+    if type(closedFlag) == "boolean" then
+        return not closedFlag
+    end
+    local uiElems = type(Window) == "table" and rawget(Window, "UIElements")
+    if type(uiElems) == "table" then
+        local mainFrame = uiElems.Main or uiElems.Window or uiElems.Container
+        if typeof(mainFrame) == "Instance" and mainFrame:IsA("GuiObject") then
+            return mainFrame.Visible
+        end
+    end
+    return nil
+end
+
+pcall(function()
     Window:OnOpen(function()
         setMenuOpenState(true)
     end)
+end)
+pcall(function()
     Window:OnClose(function()
         setMenuOpenState(false)
     end)
+end)
+
+-- Also watch WindUI's underlying Main frame visibility directly if exposed
+pcall(function()
+    local uiElems = type(Window) == "table" and rawget(Window, "UIElements")
+    local mainFrame = type(uiElems) == "table" and (uiElems.Main or uiElems.Window or uiElems.Container)
+    if typeof(mainFrame) == "Instance" and mainFrame:IsA("GuiObject") then
+        Connections.MainFrameVis = mainFrame:GetPropertyChangedSignal("Visible"):Connect(function()
+            setMenuOpenState(mainFrame.Visible)
+        end)
+    end
 end)
 
 setMenuOpenState(true)
@@ -334,10 +382,6 @@ do
         StylesModule = mod
     end
 end
-
--- Connection Storage for Clean Lifecycle
-local Connections = {}
-local PropertyLocks = {}
 
 -- Pre-allocated Constant Direction Vectors (Zero Runtime Allocation)
 local VEC_FORWARD  = Vector3.new(0, 0, -1)
@@ -663,15 +707,25 @@ Connections.MouseBehaviorLock = UserInputService:GetPropertyChangedSignal("Mouse
     end
 end)
 
-if not hasWindowHooks then
-    local currentToggleEnum = Enum.KeyCode.RightControl
-    Connections.FallbackMenuKey = UserInputService.InputBegan:Connect(function(input, gp)
-        if gp then return end
-        if input.KeyCode == currentToggleEnum then
+-- Sync menu state on toggle key regardless of WindUI OnOpen support or gameProcessed flag
+Connections.MenuToggleSync = UserInputService.InputBegan:Connect(function(input)
+    if not isRunning then return end
+    if input.KeyCode ~= currentToggleKey then return end
+    local pressTime = os.clock()
+    task.defer(function()
+        if not isRunning then return end
+        local actualOpen = readWindUIOpenState()
+        if actualOpen ~= nil then
+            if actualOpen ~= isMenuOpen then
+                setMenuOpenState(actualOpen)
+            elseif actualOpen then
+                applyMouseUnlock()
+            end
+        elseif lastHookChangeTime < pressTime then
             setMenuOpenState(not isMenuOpen)
         end
     end)
-end
+end)
 
 applyCameraSettings()
 
@@ -1324,11 +1378,12 @@ ToggleFloatingIcon = Tabs.Settings:Toggle({
 Tabs.Settings:Keybind({
     Title = "Menu Toggle Key",
     Desc = "Change the keybind used to show or hide the hub",
-    Value = "RightControl",
+    Value = "K",
     Callback = function(v)
         pcall(function()
             local key = typeof(v) == "EnumItem" and v or Enum.KeyCode[tostring(v)]
             if key then
+                currentToggleKey = key
                 Window:SetToggleKey(key)
             end
         end)
