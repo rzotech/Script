@@ -6,23 +6,31 @@
 -- Features: JSON Config Auto-Save/Load, POV Camera Controls, 3D Floor Range Ring
 -- =============================================================================
 
-if getgenv().LOADED_RZOUBG then
+-- Universal Executor Environment & sUNC Service Cloning
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local safeClone = (type(cloneref) == "function") and cloneref or function(inst) return inst end
+
+local function getService(name)
+    return safeClone(game:GetService(name))
+end
+
+if ENV.LOADED_RZOUBG then
     pcall(function()
-        if getgenv().UNLOAD_RZOUBG then
-            getgenv().UNLOAD_RZOUBG()
+        if ENV.UNLOAD_RZOUBG then
+            ENV.UNLOAD_RZOUBG()
         end
     end)
 end
-getgenv().LOADED_RZOUBG = true
+ENV.LOADED_RZOUBG = true
 
 -- Core Engine Services
-local Players = game:GetService("Players")
-local Workspace = game:GetService("Workspace")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UserInputService = game:GetService("UserInputService")
-local RunService = game:GetService("RunService")
-local HttpService = game:GetService("HttpService")
-local Stats = game:GetService("Stats")
+local Players = getService("Players")
+local Workspace = getService("Workspace")
+local ReplicatedStorage = getService("ReplicatedStorage")
+local UserInputService = getService("UserInputService")
+local RunService = getService("RunService")
+local HttpService = getService("HttpService")
+local Stats = getService("Stats")
 
 local LocalPlayer = Players.LocalPlayer
 local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
@@ -146,8 +154,18 @@ end
 -- Attempt Auto-Load on startup
 loadConfigFromDisk()
 
--- External UI Framework
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+-- External UI Framework (fail-closed if HttpGet / loadstring fails)
+local uiOk, WindUI = pcall(function()
+    local src = game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+    local fn, err = loadstring(src)
+    if not fn then error(err or "loadstring failed") end
+    return fn()
+end)
+if not uiOk or type(WindUI) ~= "table" then
+    warn("[RZO HUB] Failed to load WindUI:", tostring(WindUI))
+    ENV.LOADED_RZOUBG = nil
+    return
+end
 
 -- Compact Notification Helper
 local function notifyUser(title, content, icon)
@@ -240,17 +258,25 @@ local TryPunch = MobileEvents:WaitForChild("TryPunch")
 local TryDash = MobileEvents:WaitForChild("TryDash")
 local UseSpecial = MobileEvents:WaitForChild("UseSpecial")
 
--- State References
+-- State References (non-blocking: if player is still loading, States.ChildAdded binds automatically)
 local States = Workspace:WaitForChild("States")
-local myState = States:WaitForChild(LocalPlayer.Name, 10)
-if not myState then return end
+local myState = States:FindFirstChild(LocalPlayer.Name) or States:WaitForChild(LocalPlayer.Name, 2)
+local Occupied = myState and myState:FindFirstChild("Occupied") or nil
+local PlayerData = myState and myState:FindFirstChild("PlayerData") or nil
+local CharacterData = myState and myState:FindFirstChild("CharacterData") or nil
 
-local Occupied = myState:WaitForChild("Occupied", 10)
-local PlayerData = myState:WaitForChild("PlayerData", 10)
-local CharacterData = myState:WaitForChild("CharacterData", 10)
-
--- Styles Module
-local StylesModule = require(ReplicatedStorage.Modules.Styles)
+-- Styles Module (safe pcall fallback for partial-sUNC executors)
+local StylesModule = {}
+do
+    local ok, mod = pcall(function()
+        local modules = ReplicatedStorage:FindFirstChild("Modules")
+        local styles = modules and modules:FindFirstChild("Styles")
+        return styles and require(styles) or {}
+    end)
+    if ok and type(mod) == "table" then
+        StylesModule = mod
+    end
+end
 
 -- Connection Storage for Clean Lifecycle
 local Connections = {}
@@ -263,24 +289,33 @@ local VEC_LEFT     = Vector3.new(-1, 0, 0)
 local VEC_RIGHT    = Vector3.new(1, 0, 0)
 local VEC_ZERO     = Vector3.zero
 
--- PlayerModule Movement Vector Hook
-local PlayerModule = require(PlayerScripts:WaitForChild("PlayerModule"))
-local Controls = PlayerModule:GetControls()
+-- PlayerModule Movement Vector Hook (safe pcall guard)
+local Controls = nil
+local rawGetMoveVector = nil
 local activeSpoofVector = nil
 
-local rawGetMoveVector = Controls.GetMoveVector
-function Controls:GetMoveVector()
-    if activeSpoofVector then
-        if activeSpoofVector == "Right" then return VEC_RIGHT end
-        if activeSpoofVector == "Left" then return VEC_LEFT end
-        if activeSpoofVector == "Forward" then return VEC_FORWARD end
-        if activeSpoofVector == "Backward" then return VEC_BACKWARD end
+pcall(function()
+    local pmScript = PlayerScripts:WaitForChild("PlayerModule", 5)
+    if pmScript then
+        local pm = require(pmScript)
+        Controls = pm and pm:GetControls()
+        if Controls and Controls.GetMoveVector then
+            rawGetMoveVector = Controls.GetMoveVector
+            function Controls:GetMoveVector()
+                if activeSpoofVector then
+                    if activeSpoofVector == "Right" then return VEC_RIGHT end
+                    if activeSpoofVector == "Left" then return VEC_LEFT end
+                    if activeSpoofVector == "Forward" then return VEC_FORWARD end
+                    if activeSpoofVector == "Backward" then return VEC_BACKWARD end
+                end
+                if self.activeController then
+                    return self.activeController:GetMoveVector()
+                end
+                return VEC_ZERO
+            end
+        end
     end
-    if self.activeController then
-        return self.activeController:GetMoveVector()
-    end
-    return VEC_ZERO
-end
+end)
 
 -- Cached Opponent, Local Style & Smart System References
 local cachedOpponent = nil
@@ -543,6 +578,11 @@ local lastTelemetryDesc = ""
 local function updateTelemetryUI()
     refreshPingCache()
 
+    if not myHrp or not myHrp.Parent then
+        myChar = LocalPlayer.Character
+        myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    end
+
     local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
     local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
     local pingText = Config.PingAdaptive
@@ -616,7 +656,7 @@ end
 
 -- Throttled UI Telemetry Loop (0.75s saves frame budget; local flag prevents double-loop on reload)
 task.spawn(function()
-    while isRunning and getgenv().LOADED_RZOUBG do
+    while isRunning and ENV.LOADED_RZOUBG do
         pcall(updateTelemetryUI)
         task.wait(0.75)
     end
@@ -1161,8 +1201,8 @@ Tabs.Settings:Button({
     Title = "Unload Script",
     Desc = "Disconnects all hooks, restores camera/movement, and closes the UI",
     Callback = function()
-        if getgenv().UNLOAD_RZOUBG then
-            getgenv().UNLOAD_RZOUBG()
+        if ENV.UNLOAD_RZOUBG then
+            ENV.UNLOAD_RZOUBG()
         end
     end,
 })
@@ -1347,7 +1387,7 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
 end)
 
 -- Unload & Cleanup Handler
-getgenv().UNLOAD_RZOUBG = function()
+ENV.UNLOAD_RZOUBG = function()
     isRunning = false
     pcall(function() RunService:UnbindFromRenderStep(CAMERA_RENDER_STEP_NAME) end)
     pcall(function()
@@ -1371,9 +1411,11 @@ getgenv().UNLOAD_RZOUBG = function()
     if rangeCircle then
         pcall(function() rangeCircle:Destroy() end)
     end
-    Controls.GetMoveVector = rawGetMoveVector
+    if Controls and rawGetMoveVector then
+        Controls.GetMoveVector = rawGetMoveVector
+    end
     pcall(function() Window:Destroy() end)
-    getgenv().LOADED_RZOUBG = nil
+    ENV.LOADED_RZOUBG = nil
 end
 
 notifyUser("RZO HUB", "Ready.", "zap")
