@@ -229,6 +229,63 @@ local function applyOpenButtonState(enabled)
 end
 applyOpenButtonState(Config.ShowToggleIcon)
 
+-- Menu Open/Close State & Mouse Unlocker (frees cursor only while UI is open)
+local isMenuOpen = true
+local modalGui = nil
+local modalBtn = nil
+local settingMouseState = false
+
+do
+    local ok, pGui = pcall(function()
+        return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    end)
+    if ok and pGui then
+        modalGui = Instance.new("ScreenGui")
+        modalGui.Name = "RZO_MouseUnlocker"
+        modalGui.ResetOnSpawn = false
+        modalGui.IgnoreGuiInset = true
+        modalGui.DisplayOrder = 999999
+        modalGui.Enabled = true
+
+        modalBtn = Instance.new("TextButton")
+        modalBtn.Name = "ModalAnchor"
+        modalBtn.Size = UDim2.fromOffset(0, 0)
+        modalBtn.BackgroundTransparency = 1
+        modalBtn.Text = ""
+        modalBtn.Selectable = false
+        modalBtn.Active = false
+        modalBtn.Modal = true
+        modalBtn.Parent = modalGui
+
+        modalGui.Parent = pGui
+    end
+end
+
+local function setMenuOpenState(open)
+    isMenuOpen = open
+    if modalBtn then modalBtn.Modal = open end
+    if modalGui then modalGui.Enabled = open end
+    if open then
+        settingMouseState = true
+        pcall(function()
+            UserInputService.MouseIconEnabled = true
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end)
+        settingMouseState = false
+    end
+end
+
+local hasWindowHooks = pcall(function()
+    Window:OnOpen(function()
+        setMenuOpenState(true)
+    end)
+    Window:OnClose(function()
+        setMenuOpenState(false)
+    end)
+end)
+
+setMenuOpenState(true)
+
 -- Tabs Declaration: Organized by Function
 local Tabs = {
     Combat = Window:Tab({
@@ -416,6 +473,12 @@ rangeCircle.AlwaysOnTop = true
 rangeCircle.ZIndex = 5
 rangeCircle.Visible = false
 
+local function getHorizontalDistance(posA, posB)
+    local dx = posA.X - posB.X
+    local dz = posA.Z - posB.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
 local function updateRangeCircleColor(currentDist)
     if not Config.ShowRangeCircle or not myHrp or not cachedOpponent then
         if rangeCircle.Visible then
@@ -431,9 +494,12 @@ local function updateRangeCircleColor(currentDist)
     end
     local dist = currentDist
     if dist == nil and cachedOppHrp and cachedOppHrp.Parent then
-        dist = (cachedOppHrp.Position - myHrp.Position).Magnitude
+        dist = getHorizontalDistance(myHrp.Position, cachedOppHrp.Position)
     end
-    rangeCircle.Color3 = (dist and dist <= Config.AutoDodgeDistance) and COLOR_RANGE_IN or COLOR_RANGE_OUT
+    local targetColor = (dist and dist <= Config.AutoDodgeDistance) and COLOR_RANGE_IN or COLOR_RANGE_OUT
+    if rangeCircle.Color3 ~= targetColor then
+        rangeCircle.Color3 = targetColor
+    end
 end
 
 local function flashAttackTelegraph(color, duration)
@@ -525,17 +591,41 @@ local function setPropertyLock(instance, value)
     instance.Value = value
 end
 
-local CAMERA_RENDER_STEP_NAME = "RZO_UBG_CameraOverride"
+-- Event-Driven Camera Override (zero per-frame polling, zero FOV oscillation/jitter)
+local settingFOV = false
+local settingZoom = false
 
--- Apply Camera Settings (also refreshes CurrentCamera in case Roblox replaced it)
+local function bindCameraSignals(cam)
+    if Connections.FOVLock then
+        Connections.FOVLock:Disconnect()
+        Connections.FOVLock = nil
+    end
+    if not cam then return end
+    Connections.FOVLock = cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
+        if not isRunning or settingFOV or not Config.EnableFOV then return end
+        if cam.FieldOfView ~= Config.FieldOfView then
+            settingFOV = true
+            cam.FieldOfView = Config.FieldOfView
+            settingFOV = false
+        end
+    end)
+end
+
 local function applyCameraSettings()
     pcall(function()
         CurrentCamera = Workspace.CurrentCamera
-        if CurrentCamera and Config.EnableFOV then
-            CurrentCamera.FieldOfView = Config.FieldOfView
+        if CurrentCamera then
+            bindCameraSignals(CurrentCamera)
+            if Config.EnableFOV and CurrentCamera.FieldOfView ~= Config.FieldOfView then
+                settingFOV = true
+                CurrentCamera.FieldOfView = Config.FieldOfView
+                settingFOV = false
+            end
         end
-        if LocalPlayer then
+        if LocalPlayer and LocalPlayer.CameraMaxZoomDistance ~= Config.CameraDistance then
+            settingZoom = true
             LocalPlayer.CameraMaxZoomDistance = Config.CameraDistance
+            settingZoom = false
         end
     end)
 end
@@ -545,21 +635,44 @@ Connections.CameraChanged = Workspace:GetPropertyChangedSignal("CurrentCamera"):
     applyCameraSettings()
 end)
 
--- Enforce FOV and MaxZoom after game camera step so UBG dash/ult/ring scripts cannot reset them
-pcall(function() RunService:UnbindFromRenderStep(CAMERA_RENDER_STEP_NAME) end)
-RunService:BindToRenderStep(CAMERA_RENDER_STEP_NAME, Enum.RenderPriority.Camera.Value + 1, function()
-    if not isRunning then return end
-    local cam = Workspace.CurrentCamera
-    if cam then
-        CurrentCamera = cam
-        if Config.EnableFOV and cam.FieldOfView ~= Config.FieldOfView then
-            cam.FieldOfView = Config.FieldOfView
-        end
-    end
-    if LocalPlayer and LocalPlayer.CameraMaxZoomDistance ~= Config.CameraDistance then
+Connections.ZoomLock = LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(function()
+    if not isRunning or settingZoom then return end
+    if LocalPlayer.CameraMaxZoomDistance ~= Config.CameraDistance then
+        settingZoom = true
         LocalPlayer.CameraMaxZoomDistance = Config.CameraDistance
+        settingZoom = false
     end
 end)
+
+-- Keep cursor unlocked only while UI is open (never interferes during match)
+Connections.MouseIconLock = UserInputService:GetPropertyChangedSignal("MouseIconEnabled"):Connect(function()
+    if not isRunning or not isMenuOpen or settingMouseState then return end
+    if not UserInputService.MouseIconEnabled then
+        settingMouseState = true
+        UserInputService.MouseIconEnabled = true
+        settingMouseState = false
+    end
+end)
+
+Connections.MouseBehaviorLock = UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(function()
+    if not isRunning or not isMenuOpen or settingMouseState then return end
+    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+        settingMouseState = true
+        UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        settingMouseState = false
+    end
+end)
+
+if not hasWindowHooks then
+    local currentToggleEnum = Enum.KeyCode.RightControl
+    Connections.FallbackMenuKey = UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.KeyCode == currentToggleEnum then
+            setMenuOpenState(not isMenuOpen)
+        end
+    end)
+end
+
 applyCameraSettings()
 
 -- =============================================================================
@@ -583,33 +696,34 @@ local function updateTelemetryUI()
         myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
     end
 
-    local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
-    local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
-    local pingText = Config.PingAdaptive
-        and string.format("%dms (%+dms comp)", math.floor(cachedPingMs + 0.5), -pingOffsetMs)
-        or string.format("%dms (Static)", math.floor(cachedPingMs + 0.5))
-
-    local staminaText = (cachedStaminaObj and cachedStaminaObj.Parent)
-        and string.format("%.0f", tonumber(cachedStaminaObj.Value) or 0)
-        or "N/A"
-    local guardText = (cachedBlockObj and cachedBlockObj.Parent)
-        and string.format(" | Guard: %.0f", tonumber(cachedBlockObj.Value) or 0)
-        or ""
-
     if not cachedOpponent then
-        local idleDesc = string.format(
-            "Opponent: None\nDistance: Out of Range\nRange Gate: Waiting\nYour Style: N/A\nOpponent Style: N/A\nPing: %s | Stamina: %s%s\nReverse Inputs: %s",
-            pingText,
-            staminaText,
-            guardText,
-            reverseStatus
-        )
-        if lastTelemetryDesc ~= idleDesc then
-            lastTelemetryDesc = idleDesc
-            TelemetryParagraph:SetDesc(idleDesc)
-        end
         if rangeCircle.Visible and os.clock() >= telegraphUntil then
             rangeCircle.Visible = false
+        end
+        if isMenuOpen then
+            local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
+            local roundedPing = math.floor(cachedPingMs / 5 + 0.5) * 5
+            local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
+            local pingText = Config.PingAdaptive
+                and string.format("%dms (%+dms comp)", roundedPing, -pingOffsetMs)
+                or string.format("%dms (Static)", roundedPing)
+            local staminaText = (cachedStaminaObj and cachedStaminaObj.Parent)
+                and string.format("%.0f", tonumber(cachedStaminaObj.Value) or 0)
+                or "N/A"
+            local guardText = (cachedBlockObj and cachedBlockObj.Parent)
+                and string.format(" | Guard: %.0f", tonumber(cachedBlockObj.Value) or 0)
+                or ""
+            local idleDesc = string.format(
+                "Opponent: None\nDistance: Out of Range\nRange Gate: Waiting\nYour Style: N/A\nOpponent Style: N/A\nPing: %s | Stamina: %s%s\nReverse Inputs: %s",
+                pingText,
+                staminaText,
+                guardText,
+                reverseStatus
+            )
+            if lastTelemetryDesc ~= idleDesc then
+                lastTelemetryDesc = idleDesc
+                TelemetryParagraph:SetDesc(idleDesc)
+            end
         end
         return
     end
@@ -618,8 +732,29 @@ local function updateTelemetryUI()
         cachedOppHrp = cachedOpponent:FindFirstChild("HumanoidRootPart")
     end
 
-    local currentDist = (cachedOppHrp and myHrp) and (cachedOppHrp.Position - myHrp.Position).Magnitude or nil
-    local distText = currentDist and string.format("%.1f studs", currentDist) or "Out of Range"
+    local currentDist = (cachedOppHrp and myHrp) and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position) or nil
+
+    -- Always keep lightweight 3D Floor Ring updated; skip WindUI text layout rebuilds while menu is hidden
+    updateRangeCircleColor(currentDist)
+    if not isMenuOpen then
+        return
+    end
+
+    local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
+    local roundedPing = math.floor(cachedPingMs / 5 + 0.5) * 5
+    local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
+    local pingText = Config.PingAdaptive
+        and string.format("%dms (%+dms comp)", roundedPing, -pingOffsetMs)
+        or string.format("%dms (Static)", roundedPing)
+    local staminaText = (cachedStaminaObj and cachedStaminaObj.Parent)
+        and string.format("%.0f", tonumber(cachedStaminaObj.Value) or 0)
+        or "N/A"
+    local guardText = (cachedBlockObj and cachedBlockObj.Parent)
+        and string.format(" | Guard: %.0f", tonumber(cachedBlockObj.Value) or 0)
+        or ""
+
+    local roundedDist = currentDist and (math.floor(currentDist * 2 + 0.5) * 0.5) or nil
+    local distText = roundedDist and string.format("%.1f studs", roundedDist) or "Out of Range"
     local inDodgeRange = currentDist and (currentDist <= Config.AutoDodgeDistance)
     local gateStatus = inDodgeRange and "IN RANGE" or "OUT OF RANGE"
 
@@ -649,9 +784,6 @@ local function updateTelemetryUI()
         lastTelemetryDesc = newDesc
         TelemetryParagraph:SetDesc(newDesc)
     end
-
-    -- Update 3D Floor Range Indicator Ring (respects active attack telegraph)
-    updateRangeCircleColor(currentDist)
 end
 
 -- Throttled UI Telemetry Loop (0.75s saves frame budget; local flag prevents double-loop on reload)
@@ -1010,7 +1142,9 @@ local SliderFOV = Tabs.Visuals:Slider({
             local cam = Workspace.CurrentCamera
             if cam then
                 CurrentCamera = cam
+                settingFOV = true
                 cam.FieldOfView = fov
+                settingFOV = false
             end
         end
         if Config.AutoSave then scheduleSaveConfig() end
@@ -1029,7 +1163,11 @@ local SliderCamZoom = Tabs.Visuals:Slider({
     Callback = function(v)
         local dist = math.clamp(math.floor((tonumber(v) or 25) + 0.5), 10, 120)
         Config.CameraDistance = dist
-        if LocalPlayer then LocalPlayer.CameraMaxZoomDistance = dist end
+        if LocalPlayer then
+            settingZoom = true
+            LocalPlayer.CameraMaxZoomDistance = dist
+            settingZoom = false
+        end
         if Config.AutoSave then scheduleSaveConfig() end
     end,
 })
@@ -1257,14 +1395,35 @@ ToggleInfiniteAbility = Tabs.Blatant:Toggle({
 -- =============================================================================
 
 local activeDodgeThread = nil
+local dodgeGeneration = 0
 local HEAVY_COUNTER_ARGS = { IsHeavy = true }
 local MAX_FEATURE_RANGE = 15.0
 
 local function cancelPendingDodge()
+    dodgeGeneration = dodgeGeneration + 1
     if activeDodgeThread then
         pcall(task.cancel, activeDodgeThread)
         activeDodgeThread = nil
     end
+end
+
+local function executeScheduledDodge(token, attackerCharacter)
+    activeDodgeThread = nil
+    if token ~= dodgeGeneration then return end
+    if not isRunning or not Config.AutoDodge then return end
+    if not cachedOpponent or cachedOpponent ~= attackerCharacter then return end
+    if not myHrp or not myHrp.Parent or not cachedOppHrp or not cachedOppHrp.Parent then return end
+    if Config.EnforceDistance and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position) > Config.AutoDodgeDistance then
+        return
+    end
+    if not canExecuteDodge() then return end
+    performDirectionalDodge(attackerCharacter)
+end
+
+local function scheduleDodge(delaySec, attackerCharacter)
+    cancelPendingDodge()
+    local token = dodgeGeneration
+    activeDodgeThread = task.delay(delaySec, executeScheduledDodge, token, attackerCharacter)
 end
 
 Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(payload)
@@ -1286,8 +1445,8 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         if not cachedOppHrp then return end
     end
 
-    -- Fast Euclidean Distance Calculation
-    local currentDistance = (cachedOppHrp.Position - myHrp.Position).Magnitude
+    -- Horizontal (XZ) distance matches the 2D floor range circle 1:1
+    local currentDistance = getHorizontalDistance(myHrp.Position, cachedOppHrp.Position)
     if Config.EnforceDistance and currentDistance > MAX_FEATURE_RANGE then
         return
     end
@@ -1331,7 +1490,7 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         UseSpecial:Fire({ PushDirection = "Up" })
     end
 
-    -- Feint Handling: only intercepts when AntiFeint is enabled; otherwise lets existing AutoDodge thread run
+    -- Feint Handling: only intercepts when AntiFeint is enabled; never auto-punishes if AutoCounter is off
     if isFeint then
         if not Config.AntiFeint then
             return
@@ -1339,25 +1498,20 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         cancelPendingDodge()
 
         local inFeintRange = (not Config.EnforceDistance) or (currentDistance <= Config.AntiFeintDistance)
+        local inDodgeRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoDodgeDistance)
         if inFeintRange then
-            if isHeavy then
+            if isHeavy and Config.AutoCounter then
                 if not (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true) then
                     TryPunch:Fire(cachedReverseInputs and HEAVY_COUNTER_ARGS or nil)
                 end
-            elseif Config.AutoDodge and canExecuteDodge() then
-                local feintDelay = getEffectiveDelay(Config.M1Delay)
-                activeDodgeThread = task.delay(feintDelay, function()
-                    activeDodgeThread = nil
-                    if not isRunning or not cachedOpponent or not myHrp or not myHrp.Parent then return end
-                    if not canExecuteDodge() then return end
-                    performDirectionalDodge(attackerCharacter)
-                end)
+            elseif (not isHeavy) and Config.AutoDodge and inDodgeRange and canExecuteDodge() then
+                scheduleDodge(getEffectiveDelay(Config.M1Delay), attackerCharacter)
             end
         end
         return
     end
 
-    -- Auto Counter on Heavy Windup Startup: Checks AutoCounterDistance (returns so AutoDodge doesn't cancel/override punch)
+    -- Auto Counter on Heavy Windup Startup: strictly gated by Config.AutoCounter
     local inCounterRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoCounterDistance)
     if isHeavy and Config.AutoCounter and inCounterRange then
         if not (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true) then
@@ -1367,32 +1521,27 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         end
     end
 
-    -- Auto Dodge Gate: Checks AutoDodgeDistance + Smart Stamina/Stunned Guard
+    -- Auto Dodge Gate: strictly matched to floor circle radius + Smart Stamina/Stunned Guard
     local inDodgeRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoDodgeDistance)
     if not Config.AutoDodge or not inDodgeRange or not canExecuteDodge() then
         return
     end
 
     local baseDelay = isUltimate and Config.UltDelay or (isHeavy and Config.M2Delay or Config.M1Delay)
-    local targetDelay = getEffectiveDelay(baseDelay)
-
-    cancelPendingDodge()
-
-    activeDodgeThread = task.delay(targetDelay, function()
-        activeDodgeThread = nil
-        if not isRunning or not cachedOpponent or not myHrp or not myHrp.Parent then return end
-        if not canExecuteDodge() then return end
-        performDirectionalDodge(attackerCharacter)
-    end)
+    scheduleDodge(getEffectiveDelay(baseDelay), attackerCharacter)
 end)
 
 -- Unload & Cleanup Handler
 ENV.UNLOAD_RZOUBG = function()
     isRunning = false
-    pcall(function() RunService:UnbindFromRenderStep(CAMERA_RENDER_STEP_NAME) end)
+    setMenuOpenState(false)
     pcall(function()
         local cam = Workspace.CurrentCamera
-        if cam then cam.FieldOfView = 70 end
+        if cam then
+            settingFOV = true
+            cam.FieldOfView = 70
+            settingFOV = false
+        end
     end)
     if telegraphResetThread then
         pcall(task.cancel, telegraphResetThread)
@@ -1410,6 +1559,11 @@ ENV.UNLOAD_RZOUBG = function()
     cancelPendingDodge()
     if rangeCircle then
         pcall(function() rangeCircle:Destroy() end)
+    end
+    if modalGui then
+        pcall(function() modalGui:Destroy() end)
+        modalGui = nil
+        modalBtn = nil
     end
     if Controls and rawGetMoveVector then
         Controls.GetMoveVector = rawGetMoveVector
