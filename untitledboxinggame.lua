@@ -54,8 +54,9 @@ local Config = {
     AutoCounter = true,
     AutoCounterDistance = 7.5,
     M1Delay = 0.30,
-    M2Delay = 0.45,
-    UltDelay = 0.38,
+    M2Delay = 0.34,
+    UltDelay = 0.36,
+    ConfigVersion = 2,
     PingAdaptive = true,
     SmartStaminaGuard = true,
     MinStaminaToDodge = 15,
@@ -100,6 +101,7 @@ local function saveConfigToDisk()
             M1Delay = Config.M1Delay,
             M2Delay = Config.M2Delay,
             UltDelay = Config.UltDelay,
+            ConfigVersion = 2,
             PingAdaptive = Config.PingAdaptive,
             SmartStaminaGuard = Config.SmartStaminaGuard,
             MinStaminaToDodge = Config.MinStaminaToDodge,
@@ -145,6 +147,12 @@ local function loadConfigFromDisk()
             if Config[k] ~= nil and type(Config[k]) == type(v) then
                 Config[k] = v
             end
+        end
+        -- Migrate untouched legacy v1 M2Delay (0.45s) to faster v2 tuning (0.34s)
+        if not res.ConfigVersion then
+            if res.M2Delay == 0.45 then Config.M2Delay = 0.34 end
+            if res.UltDelay == 0.38 then Config.UltDelay = 0.36 end
+            Config.ConfigVersion = 2
         end
         return true
     end
@@ -233,13 +241,16 @@ applyOpenButtonState(Config.ShowToggleIcon)
 local Connections = {}
 local PropertyLocks = {}
 
--- Menu Open/Close State & Mouse Unlocker (frees cursor only while UI is open)
-local isMenuOpen = true
+-- Menu Open/Close State & Mouse Unlocker (frees cursor only while UI is open; restores game state on close)
+local isMenuOpen = false
 local currentToggleKey = Enum.KeyCode.K
 local modalGui = nil
 local modalBtn = nil
 local settingMouseState = false
 local lastHookChangeTime = 0
+
+local savedMouseIconEnabled = UserInputService.MouseIconEnabled
+local savedMouseBehavior = UserInputService.MouseBehavior
 
 do
     local ok, pGui = pcall(function()
@@ -279,9 +290,27 @@ local function applyMouseUnlock()
     settingMouseState = false
 end
 
+local function restoreMouseState()
+    settingMouseState = true
+    pcall(function()
+        UserInputService.MouseIconEnabled = savedMouseIconEnabled
+        UserInputService.MouseBehavior = savedMouseBehavior
+    end)
+    settingMouseState = false
+end
+
 local function setMenuOpenState(open)
+    local wasOpen = isMenuOpen
     isMenuOpen = open
     lastHookChangeTime = os.clock()
+
+    if open and not wasOpen then
+        pcall(function()
+            savedMouseIconEnabled = UserInputService.MouseIconEnabled
+            savedMouseBehavior = UserInputService.MouseBehavior
+        end)
+    end
+
     if modalBtn then
         modalBtn.Visible = open
         modalBtn.Modal = open
@@ -289,22 +318,37 @@ local function setMenuOpenState(open)
     if modalGui then
         modalGui.Enabled = open
     end
+
     if open then
         applyMouseUnlock()
         task.defer(applyMouseUnlock)
+    elseif wasOpen then
+        restoreMouseState()
+        task.defer(restoreMouseState)
     end
 end
 
 local function readWindUIOpenState()
-    local closedFlag = type(Window) == "table" and rawget(Window, "Closed")
+    if type(Window) ~= "table" then return nil end
+    local closedFlag = rawget(Window, "Closed")
     if type(closedFlag) == "boolean" then
         return not closedFlag
     end
-    local uiElems = type(Window) == "table" and rawget(Window, "UIElements")
+    local openedFlag = rawget(Window, "Opened")
+    if type(openedFlag) == "boolean" then
+        return openedFlag
+    end
+    local uiElems = rawget(Window, "UIElements")
     if type(uiElems) == "table" then
         local mainFrame = uiElems.Main or uiElems.Window or uiElems.Container
-        if typeof(mainFrame) == "Instance" and mainFrame:IsA("GuiObject") then
-            return mainFrame.Visible
+        if typeof(mainFrame) == "Instance" then
+            local screenGui = mainFrame:FindFirstAncestorWhichIsA("ScreenGui")
+            if screenGui and not screenGui.Enabled then
+                return false
+            end
+            if mainFrame:IsA("GuiObject") then
+                return mainFrame.Visible
+            end
         end
     end
     return nil
@@ -321,14 +365,27 @@ pcall(function()
     end)
 end)
 
--- Also watch WindUI's underlying Main frame visibility directly if exposed
+-- Also watch WindUI's underlying Main frame & ScreenGui visibility directly if exposed
 pcall(function()
     local uiElems = type(Window) == "table" and rawget(Window, "UIElements")
     local mainFrame = type(uiElems) == "table" and (uiElems.Main or uiElems.Window or uiElems.Container)
-    if typeof(mainFrame) == "Instance" and mainFrame:IsA("GuiObject") then
-        Connections.MainFrameVis = mainFrame:GetPropertyChangedSignal("Visible"):Connect(function()
-            setMenuOpenState(mainFrame.Visible)
-        end)
+    if typeof(mainFrame) == "Instance" then
+        if mainFrame:IsA("GuiObject") then
+            Connections.MainFrameVis = mainFrame:GetPropertyChangedSignal("Visible"):Connect(function()
+                setMenuOpenState(mainFrame.Visible)
+            end)
+        end
+        local screenGui = mainFrame:FindFirstAncestorWhichIsA("ScreenGui")
+        if screenGui then
+            Connections.MainGuiEnabled = screenGui:GetPropertyChangedSignal("Enabled"):Connect(function()
+                if not screenGui.Enabled then
+                    setMenuOpenState(false)
+                else
+                    local actual = readWindUIOpenState()
+                    setMenuOpenState(actual ~= false)
+                end
+            end)
+        end
     end
 end)
 
@@ -429,6 +486,8 @@ local cachedStaminaObj = nil
 local cachedBlockObj = nil
 local cachedStunnedObj = nil
 local cachedRagdollObj = nil
+local cachedDashingObj = nil
+local cachedAttackingObj = nil
 
 local BASELINE_PING_MS = 60
 local MIN_EFFECTIVE_DELAY = 0.04
@@ -448,7 +507,14 @@ local function refreshPingCache()
         local net = Stats and Stats:FindFirstChild("Network")
         local items = net and net:FindFirstChild("ServerStatsItem")
         local pingItem = items and items:FindFirstChild("Data Ping")
-        return pingItem and pingItem:GetValue()
+        local v = pingItem and pingItem:GetValue()
+        if type(v) == "number" and v > 0 then
+            return v
+        end
+        if LocalPlayer and LocalPlayer.GetNetworkPing then
+            return LocalPlayer:GetNetworkPing() * 2000
+        end
+        return nil
     end)
     if ok and type(val) == "number" and val > 0 then
         cachedPingMs = val
@@ -459,11 +525,28 @@ local function getAdaptiveOffsetSec()
     if not Config.PingAdaptive or cachedPingMs <= 0 then
         return 0
     end
-    return math.clamp((cachedPingMs - BASELINE_PING_MS) * 0.0005, -0.03, 0.15)
+    -- Compensate excess RTT above baseline without ever adding extra delay at low ping
+    return math.clamp((cachedPingMs - BASELINE_PING_MS) * 0.001, 0, 0.22)
 end
 
 local function getEffectiveDelay(baseDelay)
     return math.max(MIN_EFFECTIVE_DELAY, baseDelay - getAdaptiveOffsetSec())
+end
+
+local function canCounterNow()
+    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then
+        return false
+    end
+    if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then
+        return false
+    end
+    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then
+        return false
+    end
+    if cachedAttackingObj and cachedAttackingObj.Parent and cachedAttackingObj.Value == true then
+        return false
+    end
+    return true
 end
 
 local function canExecuteDodge()
@@ -688,10 +771,11 @@ Connections.ZoomLock = LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistan
     end
 end)
 
--- Keep cursor unlocked only while UI is open (never interferes during match)
+-- Keep cursor unlocked only while UI is open; track game's desired mouse state so closing restores it cleanly
 Connections.MouseIconLock = UserInputService:GetPropertyChangedSignal("MouseIconEnabled"):Connect(function()
     if not isRunning or not isMenuOpen or settingMouseState then return end
     if not UserInputService.MouseIconEnabled then
+        savedMouseIconEnabled = false
         settingMouseState = true
         UserInputService.MouseIconEnabled = true
         settingMouseState = false
@@ -700,19 +784,21 @@ end)
 
 Connections.MouseBehaviorLock = UserInputService:GetPropertyChangedSignal("MouseBehavior"):Connect(function()
     if not isRunning or not isMenuOpen or settingMouseState then return end
-    if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+    local current = UserInputService.MouseBehavior
+    if current ~= Enum.MouseBehavior.Default then
+        savedMouseBehavior = current
         settingMouseState = true
         UserInputService.MouseBehavior = Enum.MouseBehavior.Default
         settingMouseState = false
     end
 end)
 
--- Sync menu state on toggle key regardless of WindUI OnOpen support or gameProcessed flag
+-- Sync menu state on toggle key (checks after WindUI animation/state flip)
 Connections.MenuToggleSync = UserInputService.InputBegan:Connect(function(input)
     if not isRunning then return end
     if input.KeyCode ~= currentToggleKey then return end
     local pressTime = os.clock()
-    task.defer(function()
+    local function syncFromWindow()
         if not isRunning then return end
         local actualOpen = readWindUIOpenState()
         if actualOpen ~= nil then
@@ -724,7 +810,9 @@ Connections.MenuToggleSync = UserInputService.InputBegan:Connect(function(input)
         elseif lastHookChangeTime < pressTime then
             setMenuOpenState(not isMenuOpen)
         end
-    end)
+    end
+    task.defer(syncFromWindow)
+    task.delay(0.25, syncFromWindow)
 end)
 
 applyCameraSettings()
@@ -901,9 +989,13 @@ local function bindPlayerState(stateFolder)
 
         cachedStunnedObj = Occupied:FindFirstChild("Stunned")
         cachedRagdollObj = Occupied:FindFirstChild("Ragdolled")
+        cachedDashingObj = Occupied:FindFirstChild("Dashing")
+        cachedAttackingObj = Occupied:FindFirstChild("Attacking")
     else
         cachedStunnedObj = nil
         cachedRagdollObj = nil
+        cachedDashingObj = nil
+        cachedAttackingObj = nil
     end
 
     if CharacterData then
@@ -1260,25 +1352,25 @@ Tabs.Settings:Section({ Title = "Combat Presets" })
 
 Tabs.Settings:Button({
     Title = "Safe / Legit Preset",
-    Desc = "Natural reaction delays (M1 0.34s / M2 0.48s) and tighter range",
+    Desc = "Natural reaction delays (M1 0.34s / M2 0.38s) and tighter range",
     Callback = function()
-        applyCombatPreset("Safe / Legit", 0.34, 0.48, 0.42, 7.5, 7.0, 6.5)
+        applyCombatPreset("Safe / Legit", 0.34, 0.38, 0.40, 7.5, 7.0, 6.5)
     end,
 })
 
 Tabs.Settings:Button({
     Title = "Balanced (Default Preset)",
-    Desc = "Standard factory timings (M1 0.30s / M2 0.45s / Ult 0.38s)",
+    Desc = "Standard factory timings (M1 0.30s / M2 0.34s / Ult 0.36s)",
     Callback = function()
-        applyCombatPreset("Balanced", 0.30, 0.45, 0.38, 8.5, 8.0, 7.5)
+        applyCombatPreset("Balanced", 0.30, 0.34, 0.36, 8.5, 8.0, 7.5)
     end,
 })
 
 Tabs.Settings:Button({
     Title = "Aggressive / Fast Preset",
-    Desc = "Snappy dodge & max counter reach (M1 0.24s / M2 0.38s)",
+    Desc = "Snappy dodge & max counter reach (M1 0.24s / M2 0.28s)",
     Callback = function()
-        applyCombatPreset("Aggressive", 0.24, 0.38, 0.32, 9.5, 9.0, 8.5)
+        applyCombatPreset("Aggressive", 0.24, 0.28, 0.30, 9.5, 9.0, 8.5)
     end,
 })
 
@@ -1528,17 +1620,6 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
     local isUltimate = (string.byte(attackStr, 6) == 49)
     local isFeint    = (string.byte(attackStr, 20) == 49)
 
-    -- Visual Attack Telegraph on Floor Ring (non-blocking; overrides color briefly)
-    if isFeint then
-        flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
-    elseif isUltimate then
-        flashAttackTelegraph(COLOR_TELEGRAPH_ULT, 0.48)
-    elseif isHeavy then
-        flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.42)
-    else
-        flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
-    end
-
     -- Ghost Style Instant Counter Pulse (only when Ghost is equipped and attack is not a feint)
     if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" and not isFeint then
         UseSpecial:Fire({ PushDirection = "Down" })
@@ -1547,6 +1628,7 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
 
     -- Feint Handling: only intercepts when AntiFeint is enabled; never auto-punishes if AutoCounter is off
     if isFeint then
+        flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
         if not Config.AntiFeint then
             return
         end
@@ -1555,10 +1637,8 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         local inFeintRange = (not Config.EnforceDistance) or (currentDistance <= Config.AntiFeintDistance)
         local inDodgeRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoDodgeDistance)
         if inFeintRange then
-            if isHeavy and Config.AutoCounter then
-                if not (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true) then
-                    TryPunch:Fire(cachedReverseInputs and HEAVY_COUNTER_ARGS or nil)
-                end
+            if isHeavy and Config.AutoCounter and canCounterNow() then
+                TryPunch:Fire(cachedReverseInputs and HEAVY_COUNTER_ARGS or nil)
             elseif (not isHeavy) and Config.AutoDodge and inDodgeRange and canExecuteDodge() then
                 scheduleDodge(getEffectiveDelay(Config.M1Delay), attackerCharacter)
             end
@@ -1566,14 +1646,22 @@ Connections.ReplicateAttack = ReplicateTryAttack.OnClientEvent:Connect(function(
         return
     end
 
-    -- Auto Counter on Heavy Windup Startup: strictly gated by Config.AutoCounter
+    -- Auto Counter on Heavy Windup Startup: strictly gated by Config.AutoCounter; falls through to AutoDodge if busy
     local inCounterRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoCounterDistance)
-    if isHeavy and Config.AutoCounter and inCounterRange then
-        if not (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true) then
-            cancelPendingDodge()
-            TryPunch:Fire(cachedReverseInputs and HEAVY_COUNTER_ARGS or nil)
-            return
-        end
+    if isHeavy and Config.AutoCounter and inCounterRange and canCounterNow() then
+        cancelPendingDodge()
+        TryPunch:Fire(cachedReverseInputs and HEAVY_COUNTER_ARGS or nil)
+        flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.42)
+        return
+    end
+
+    -- Visual Attack Telegraph (runs after scheduling counter/dodge so it never delays reaction)
+    if isUltimate then
+        flashAttackTelegraph(COLOR_TELEGRAPH_ULT, 0.48)
+    elseif isHeavy then
+        flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.42)
+    else
+        flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
     -- Auto Dodge Gate: strictly matched to floor circle radius + Smart Stamina/Stunned Guard
