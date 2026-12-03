@@ -47,6 +47,7 @@ local CurrentCamera = Workspace.CurrentCamera or Workspace:WaitForChild("Camera"
 -- Character & RootPart Pointer Caching
 local myChar = LocalPlayer.Character
 local myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
 
 -- Configuration Persistence Path
 local CONFIG_FILE = "RZOHub/ubg_config.json"
@@ -63,14 +64,14 @@ local Config = {
     AutoCounterDistance = 6.5,
     PerfectPunch = false,
     PerfectPunchDelayMs = 0.0,
-    M1Delay = 0.30,
-    M2Delay = 0.46,
-    UltDelay = 0.36,
-    ConfigVersion = 6,
+    M1Delay = 0.26,
+    M2Delay = 0.42,
+    UltDelay = 0.32,
+    ConfigVersion = 7,
     PingAdaptive = true,
     SmartM2StyleOffset = true,
     DetectHeldHeavy = true,
-    HeavyReleaseDelay = 0.16,
+    HeavyReleaseDelay = 0.13,
     SmartStaminaGuard = false,
     MinStaminaToDodge = 15,
     NoReverseInputs = false,
@@ -102,6 +103,8 @@ local punchLoopGeneration = 0
 local lastPunchAttempt = 0
 local lastScriptPunchFireClock = 0
 local heldTouchInput = nil
+local heldHardwareInput = nil
+local cancelHoldArmThread = nil
 local tryStartMobileM1Hold = nil
 local syncCurrentAbilityWatcher = nil
 local activeDodgeThread = nil
@@ -112,6 +115,8 @@ local sessionFeints = 0
 local sessionHeavies = 0
 local updateTelemetryUI = nil
 local cancelPendingDodge = nil
+local cancelPendingFeintCounter = nil
+local onLocalPlayerGotHit = nil
 
 local Connections = {}
 local PropertyLocks = {}
@@ -154,7 +159,7 @@ local function saveConfigToDisk()
             M1Delay = Config.M1Delay,
             M2Delay = Config.M2Delay,
             UltDelay = Config.UltDelay,
-            ConfigVersion = 6,
+            ConfigVersion = 7,
             PingAdaptive = Config.PingAdaptive,
             SmartM2StyleOffset = Config.SmartM2StyleOffset,
             DetectHeldHeavy = Config.DetectHeldHeavy,
@@ -222,7 +227,13 @@ local function loadConfigFromDisk()
         if ver < 6 then
             Config.AutoCounter = false
         end
-        Config.ConfigVersion = 6
+        if ver < 7 then
+            if res.M1Delay == 0.30 then Config.M1Delay = 0.26 end
+            if res.M2Delay == 0.46 then Config.M2Delay = 0.42 end
+            if res.UltDelay == 0.36 then Config.UltDelay = 0.32 end
+            if res.HeavyReleaseDelay == 0.16 then Config.HeavyReleaseDelay = 0.13 end
+        end
+        Config.ConfigVersion = 7
         return true
     end
     return false
@@ -1051,9 +1062,9 @@ local cachedPingMs = 60
 local refreshPingCache, getAdaptiveOffsetSec, getEffectiveDelay, getStaminaPercent
 
 do
-    local BASELINE_PING_MS = 60
+    local PING_RTT_FACTOR = 0.00090
     local MIN_EFFECTIVE_DELAY = 0.04
-    local MIN_M2_EFFECTIVE_DELAY = 0.22
+    local MIN_M2_EFFECTIVE_DELAY = 0.16
 
     local STYLE_M2_OFFSET = {
         ghost = -0.05,
@@ -1114,7 +1125,7 @@ do
         if not Config.PingAdaptive or cachedPingMs <= 0 then
             return 0
         end
-        return math.clamp((cachedPingMs - BASELINE_PING_MS) * 0.001, 0, 0.14)
+        return math.clamp(cachedPingMs * PING_RTT_FACTOR, 0.02, 0.18)
     end
 
     local function getM2StyleOffsetSec()
@@ -1212,21 +1223,37 @@ local function canExecuteDodge()
     return true
 end
 
--- Spam M1 Chain (0.0-1.0ms rapid light-punch spam while holding M1 or mobile Touch; never stalls on server Attacking lag)
+-- Spam M1 Chain (0.0-1.0ms rapid light-punch spam on Hold-Press >= 0.18s across Android Touch/Light UI, PC Mouse, and Hardware Gamepad)
 local function stopPerfectPunchChain()
     isHoldingM1 = false
     heldTouchInput = nil
+    heldHardwareInput = nil
     punchLoopGeneration = punchLoopGeneration + 1
+    if cancelHoldArmThread then
+        cancelHoldArmThread()
+    end
 end
 
-local function canPerfectPunchNow()
+local function isPunchHoldInputDead()
     if heldTouchInput then
         local st = heldTouchInput.UserInputState
         if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
-            heldTouchInput = nil
-            isHoldingM1 = false
-            return false
+            return true
         end
+    end
+    if heldHardwareInput then
+        local st = heldHardwareInput.UserInputState
+        if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+            return true
+        end
+    end
+    return false
+end
+
+local function canPerfectPunchNow()
+    if isPunchHoldInputDead() then
+        stopPerfectPunchChain()
+        return false
     end
     if not isRunning or not Config.PerfectPunch or not isHoldingM1 or isMenuOpen then
         return false
@@ -1265,6 +1292,10 @@ local function startPerfectPunchLoop()
     local gen = punchLoopGeneration
     task.spawn(function()
         while isRunning and isHoldingM1 and Config.PerfectPunch and gen == punchLoopGeneration do
+            if isPunchHoldInputDead() then
+                stopPerfectPunchChain()
+                break
+            end
             local chainDelaySec = math.clamp(Config.PerfectPunchDelayMs, 0, 1.0) / 1000
             if chainDelaySec > 0 then
                 task.wait(chainDelaySec)
@@ -1327,11 +1358,11 @@ local TELEGRAPH = {
 local rangeCircle = Instance.new("CylinderHandleAdornment")
 rangeCircle.Name = "RZORangeIndicator"
 rangeCircle.Height = 0.05
-rangeCircle.Radius = Config.AutoDodgeDistance
-rangeCircle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
+rangeCircle.Radius = Config.AutoDodgeDistance + 0.11
+rangeCircle.InnerRadius = math.max(0.05, Config.AutoDodgeDistance - 0.11)
 rangeCircle.Color3 = Color3.fromRGB(255, 50, 50)
 rangeCircle.Transparency = 0.35
-rangeCircle.CFrame = CFrame.new(0, -2.8, 0) * CFrame.Angles(math.rad(90), 0, 0)
+rangeCircle.CFrame = CFrame.new(0, -2.97, 0) * CFrame.Angles(math.rad(90), 0, 0)
 rangeCircle.AlwaysOnTop = true
 rangeCircle.ZIndex = 5
 rangeCircle.Visible = false
@@ -1342,12 +1373,78 @@ local function getHorizontalDistance(posA, posB)
     return math.sqrt(dx * dx + dz * dz)
 end
 
-local updateRangeCircleColor, flashAttackTelegraph, setupRangeCircleAdornee, isTelegraphActive, cancelTelegraphThread
+local updateRangeCircleColor, flashAttackTelegraph, setupRangeCircleAdornee, syncRangeCircleGeometry, isTelegraphActive, cancelTelegraphThread
 do
-    local COLOR_RANGE_IN  = Color3.fromRGB(50, 255, 100)
-    local COLOR_RANGE_OUT = Color3.fromRGB(255, 50, 50)
+    local COLOR_RANGE_IN      = Color3.fromRGB(50, 255, 100)
+    local COLOR_RANGE_OUT     = Color3.fromRGB(255, 50, 50)
+    local RING_HALF_THICK     = 0.11
+    local RING_FLOOR_OFFSET   = 0.03
+    local RING_FALLBACK_DROP  = 2.97
+    local RING_FLAT_ROT       = CFrame.Angles(math.rad(90), 0, 0)
+    local RAY_DOWN_VEC        = Vector3.new(0, -10, 0)
+
     local telegraphUntil = 0
     local telegraphResetThread = nil
+    local floorRayParams = RaycastParams.new()
+    floorRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    floorRayParams.IgnoreWater = true
+    local lastFilterChar = nil
+    local lastFilterOpp = nil
+
+    syncRangeCircleGeometry = function(radiusOverride)
+        local r = math.max(0.5, tonumber(radiusOverride) or Config.AutoDodgeDistance)
+        rangeCircle.Radius = r + RING_HALF_THICK
+        rangeCircle.InnerRadius = math.max(0.05, r - RING_HALF_THICK)
+    end
+
+    local function computeFloorY()
+        if not myHrp or not myHrp.Parent then return 0 end
+        local rootY = myHrp.Position.Y
+
+        if lastFilterChar ~= myChar or lastFilterOpp ~= cachedOpponent then
+            lastFilterChar = myChar
+            lastFilterOpp = cachedOpponent
+            local ignoreList = {}
+            if myChar then table.insert(ignoreList, myChar) end
+            if cachedOpponent then table.insert(ignoreList, cachedOpponent) end
+            floorRayParams.FilterDescendantsInstances = ignoreList
+        end
+
+        local hit = Workspace:Raycast(myHrp.Position, RAY_DOWN_VEC, floorRayParams)
+        if hit then
+            local drop = rootY - hit.Position.Y
+            if drop >= 1.2 and drop <= 6.5 then
+                return hit.Position.Y + RING_FLOOR_OFFSET
+            end
+        end
+
+        if not myHum or not myHum.Parent then
+            myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+        end
+        if myHum then
+            local legExtra = 0
+            if myHum.RigType == Enum.HumanoidRigType.R6 then
+                local leftLeg = myChar and myChar:FindFirstChild("Left Leg")
+                legExtra = (leftLeg and leftLeg.Size.Y) or 2.0
+            end
+            local drop = math.clamp(myHum.HipHeight + (myHrp.Size.Y * 0.5) + legExtra - RING_FLOOR_OFFSET, 1.0, 8.0)
+            return rootY - drop
+        end
+
+        return rootY - RING_FALLBACK_DROP
+    end
+
+    local function updateRangeCircleTransform()
+        if not myHrp or not myHrp.Parent then return end
+        if rangeCircle.Adornee ~= myHrp or rangeCircle.Parent ~= myHrp then
+            rangeCircle.Adornee = myHrp
+            rangeCircle.Parent = myHrp
+        end
+        local pos = myHrp.Position
+        local floorY = computeFloorY()
+        local worldFlatCF = CFrame.new(pos.X, floorY, pos.Z) * RING_FLAT_ROT
+        rangeCircle.CFrame = myHrp.CFrame:ToObjectSpace(worldFlatCF)
+    end
 
     isTelegraphActive = function()
         return os.clock() < telegraphUntil
@@ -1361,12 +1458,13 @@ do
     end
 
     updateRangeCircleColor = function(currentDist)
-        if not Config.ShowRangeCircle or not myHrp or not cachedOpponent then
+        if not Config.ShowRangeCircle or not myHrp or not myHrp.Parent or not cachedOpponent then
             if rangeCircle.Visible then
                 rangeCircle.Visible = false
             end
             return
         end
+        updateRangeCircleTransform()
         if not rangeCircle.Visible then
             rangeCircle.Visible = true
         end
@@ -1384,10 +1482,11 @@ do
     end
 
     flashAttackTelegraph = function(color, duration)
-        if not Config.ShowRangeCircle or not Config.AttackTelegraph or not myHrp then
+        if not Config.ShowRangeCircle or not Config.AttackTelegraph or not myHrp or not myHrp.Parent then
             return
         end
         telegraphUntil = os.clock() + duration
+        updateRangeCircleTransform()
         rangeCircle.Visible = true
         rangeCircle.Color3 = color
         if telegraphResetThread then
@@ -1402,14 +1501,39 @@ do
     end
 
     setupRangeCircleAdornee = function()
-        if myHrp then
-            rangeCircle.Radius = Config.AutoDodgeDistance
-            rangeCircle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
-            rangeCircle.Adornee = myHrp
-            rangeCircle.Parent = myHrp
+        syncRangeCircleGeometry(Config.AutoDodgeDistance)
+        if myHrp and myHrp.Parent then
+            updateRangeCircleTransform()
         end
     end
     setupRangeCircleAdornee()
+
+    trackConn("RangeCircleFrame", RunService.RenderStepped:Connect(function()
+        if not isRunning or not Config.ShowRangeCircle then
+            if rangeCircle.Visible then
+                rangeCircle.Visible = false
+            end
+            return
+        end
+        if not myHrp or not myHrp.Parent then
+            myChar = LocalPlayer.Character
+            myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+            myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+        end
+        if not myHrp or not myHrp.Parent or not cachedOpponent or not cachedOpponent.Parent then
+            if rangeCircle.Visible and not isTelegraphActive() then
+                rangeCircle.Visible = false
+            end
+            return
+        end
+        if not cachedOppHrp or not cachedOppHrp.Parent then
+            cachedOppHrp = cachedOpponent:FindFirstChild("HumanoidRootPart")
+        end
+        local dist = cachedOppHrp and cachedOppHrp.Parent
+            and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position)
+            or nil
+        updateRangeCircleColor(dist)
+    end))
 end
 
 -- Slip-Dash Execution (keeps spoof alive briefly for Deferred SignalBehavior)
@@ -1512,19 +1636,30 @@ local function setPropertyLock(instance, value)
     instance.Value = value
 end
 
--- Zero-Edge Ability Energy Refill (idle when > 0; immediately fills 100% once on reaching 0)
+-- Zero-Edge Ability Energy Refill (stays idle while > 1; refills to 100% cleanly at <= 0.01 without locking)
 local cleanupAbilityWatcher, syncAbilityWatcher
 do
-    local ABILITY_ZERO_COOLDOWN_SEC = 0.80
+    local ABILITY_ZERO_THRESHOLD = 0.01
+    local ABILITY_REFILL_COOLDOWN_SEC = 0.14
+    local ABILITY_VERIFY_INTERVAL_SEC = 0.18
+    local ABILITY_MAX_VERIFY_PASSES = 8
 
     local abilityWatchInst = nil
     local abilityChangedConn = nil
     local abilityDestroyConn = nil
-    local isSelfAbilityWrite = false
-    local lastAbilityVal = nil
+    local abilityVerifyThread = nil
+    local lastSelfWriteClock = 0
     local lastAbilityRefillClock = 0
 
+    local function cancelAbilityVerify()
+        if abilityVerifyThread then
+            pcall(task.cancel, abilityVerifyThread)
+            abilityVerifyThread = nil
+        end
+    end
+
     cleanupAbilityWatcher = function()
+        cancelAbilityVerify()
         if abilityChangedConn then
             pcall(function() abilityChangedConn:Disconnect() end)
             abilityChangedConn = nil
@@ -1534,27 +1669,66 @@ do
             abilityDestroyConn = nil
         end
         abilityWatchInst = nil
-        isSelfAbilityWrite = false
-        lastAbilityVal = nil
+        lastSelfWriteClock = 0
     end
 
+    local function getTargetAbilityMax(inst)
+        local maxObj = (CharacterData and CharacterData:FindFirstChild("MaxAbilityEnergy"))
+            or (PlayerData and PlayerData:FindFirstChild("MaxAbilityEnergy"))
+        local maxNum = maxObj and tonumber(maxObj.Value)
+        if maxNum and maxNum > 1 then
+            return maxNum
+        end
+        local attrMax = inst and inst:GetAttribute("Max")
+        if type(attrMax) == "number" and attrMax > 1 then
+            return attrMax
+        end
+        return 100
+    end
+
+    local scheduleAbilityVerify
+
     local function refillAbilityOnce(inst)
+        if not isRunning or not Config.InfiniteAbility then return false end
+        if not inst or not inst.Parent or inst ~= abilityWatchInst then return false end
+
+        local cur = tonumber(inst.Value)
+        if cur and cur > ABILITY_ZERO_THRESHOLD then
+            return true
+        end
+
+        local targetMax = getTargetAbilityMax(inst)
+        local now = os.clock()
+        lastSelfWriteClock = now
+        lastAbilityRefillClock = now
+        pcall(function()
+            inst.Value = targetMax
+        end)
+        return (tonumber(inst.Value) or 0) > ABILITY_ZERO_THRESHOLD
+    end
+
+    scheduleAbilityVerify = function(inst, delaySec, attempt)
+        cancelAbilityVerify()
         if not isRunning or not Config.InfiniteAbility then return end
         if not inst or not inst.Parent or inst ~= abilityWatchInst then return end
 
-        local cur = tonumber(inst.Value)
-        if cur and cur > 0 then
-            lastAbilityVal = cur
-            return
-        end
-
-        isSelfAbilityWrite = true
-        pcall(function()
-            inst.Value = 100
+        local pass = tonumber(attempt) or 1
+        abilityVerifyThread = task.delay(delaySec or ABILITY_VERIFY_INTERVAL_SEC, function()
+            abilityVerifyThread = nil
+            if not isRunning or not Config.InfiniteAbility or inst ~= abilityWatchInst or not inst.Parent then
+                return
+            end
+            local cur = tonumber(inst.Value)
+            if cur and cur > 1 then
+                return
+            end
+            refillAbilityOnce(inst)
+            local afterVal = tonumber(inst.Value)
+            if not afterVal or afterVal <= 1 then
+                local nextWait = (pass >= ABILITY_MAX_VERIFY_PASSES) and 0.45 or math.min(0.35, ABILITY_VERIFY_INTERVAL_SEC + (pass - 1) * 0.04)
+                scheduleAbilityVerify(inst, nextWait, pass + 1)
+            end
         end)
-        lastAbilityVal = tonumber(inst.Value) or 100
-        lastAbilityRefillClock = os.clock()
-        isSelfAbilityWrite = false
     end
 
     syncAbilityWatcher = function(abilityObj)
@@ -1563,35 +1737,47 @@ do
             return
         end
         if abilityWatchInst == abilityObj and abilityChangedConn then
-            if (tonumber(abilityObj.Value) or 0) <= 0 and (os.clock() - lastAbilityRefillClock) >= ABILITY_ZERO_COOLDOWN_SEC then
-                refillAbilityOnce(abilityObj)
+            local cur = tonumber(abilityObj.Value)
+            if cur and cur <= ABILITY_ZERO_THRESHOLD then
+                if (os.clock() - lastAbilityRefillClock) >= ABILITY_REFILL_COOLDOWN_SEC then
+                    refillAbilityOnce(abilityObj)
+                end
+                scheduleAbilityVerify(abilityObj, ABILITY_VERIFY_INTERVAL_SEC, 1)
             end
             return
         end
 
         cleanupAbilityWatcher()
         abilityWatchInst = abilityObj
-        lastAbilityVal = tonumber(abilityObj.Value) or 100
 
-        if lastAbilityVal <= 0 then
+        local initVal = tonumber(abilityObj.Value)
+        if initVal and initVal <= ABILITY_ZERO_THRESHOLD then
             refillAbilityOnce(abilityObj)
+            scheduleAbilityVerify(abilityObj, ABILITY_VERIFY_INTERVAL_SEC, 1)
         end
 
         abilityChangedConn = abilityObj.Changed:Connect(function(rawVal)
-            if isSelfAbilityWrite then return end
             if not isRunning or not Config.InfiniteAbility or abilityWatchInst ~= abilityObj then return end
 
             local newNum = tonumber(rawVal)
             if not newNum then return end
 
-            local prev = lastAbilityVal or newNum
-            lastAbilityVal = newNum
+            local now = os.clock()
+            if newNum > 1 then
+                if (now - lastSelfWriteClock) >= 0.06 then
+                    cancelAbilityVerify()
+                end
+                return
+            end
 
-            if newNum <= 0 and prev > 0 then
-                local now = os.clock()
-                if (now - lastAbilityRefillClock) >= ABILITY_ZERO_COOLDOWN_SEC then
+            if newNum <= ABILITY_ZERO_THRESHOLD then
+                if (now - lastAbilityRefillClock) >= ABILITY_REFILL_COOLDOWN_SEC then
                     lastAbilityRefillClock = now
                     task.defer(refillAbilityOnce, abilityObj)
+                    scheduleAbilityVerify(abilityObj, ABILITY_VERIFY_INTERVAL_SEC, 1)
+                elseif not abilityVerifyThread then
+                    local waitSec = math.max(0.05, ABILITY_REFILL_COOLDOWN_SEC - (now - lastAbilityRefillClock) + 0.02)
+                    scheduleAbilityVerify(abilityObj, waitSec, 1)
                 end
             end
         end)
@@ -1601,6 +1787,17 @@ do
                 cleanupAbilityWatcher()
             end
         end)
+    end
+
+    syncCurrentAbilityWatcher = function()
+        if not Config.InfiniteAbility then
+            cleanupAbilityWatcher()
+            return
+        end
+        local abilityObj = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
+            or (PlayerData and PlayerData:FindFirstChild("AbilityEnergy"))
+            or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+        syncAbilityWatcher(abilityObj)
     end
 end
 
@@ -2091,6 +2288,7 @@ do
         if not myHrp or not myHrp.Parent then
             myChar = LocalPlayer.Character
             myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+            myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
         end
 
         local currentDist = nil
@@ -2252,7 +2450,7 @@ do
     addToggle(CombatForm, "Directional Dodge", "Slips opposite to the opponent's attacking fist.", "DirectionalDodge")
     addToggle(CombatForm, "Anti-Feint", "Cancels pending dodge and counters enemy feints with M1.", "AntiFeint")
     addToggle(CombatForm, "Auto Counter M2", "Throws a fast M1 counter on non-ultimate heavy startup.", "AutoCounter")
-    addToggle(CombatForm, "Spam M1 Chain", "Hold M1 to rapidly spam light punches (yields to Auto Dodge).", "PerfectPunch", function(v)
+    addToggle(CombatForm, "Spam M1 Chain", "Press & hold Light (Mobile) or M1 (PC/Controller) to spam punches.", "PerfectPunch", function(v)
         if not v then stopPerfectPunchChain() end
     end)
     addToggle(CombatForm, "Smart Stamina Guard", "Skips Auto Dodge when stamina drops below threshold.", "SmartStaminaGuard")
@@ -2265,8 +2463,7 @@ do
 
     addToggle(RangeForm, "Enforce Distance Gate", "Only trigger combat modules inside configured stud ranges.", "EnforceDistance")
     addSlider(RangeForm, "Auto Dodge Range", "Max distance to trigger Auto Dodge & ring radius.", 1.0, 15.0, 0.1, "%.1f", "AutoDodgeDistance", function(v)
-        rangeCircle.Radius = v
-        rangeCircle.InnerRadius = math.max(0.1, v - 0.25)
+        syncRangeCircleGeometry(v)
         updateRangeCircleColor()
     end)
     addSlider(RangeForm, "Anti-Feint Range", "Max distance to counter feints with M1.", 1.0, 15.0, 0.1, "%.1f", "AntiFeintDistance")
@@ -2307,8 +2504,7 @@ do
         Config.AntiFeintDistance = feintDist
         Config.AutoCounterDistance = counterDist
         Config.EnforceDistance = true
-        rangeCircle.Radius = dodgeDist
-        rangeCircle.InnerRadius = math.max(0.1, dodgeDist - 0.25)
+        syncRangeCircleGeometry(dodgeDist)
 
         ControlSyncList.M1Delay.Set(m1)
         ControlSyncList.M2Delay.Set(m2)
@@ -2325,14 +2521,14 @@ do
         notifyUser("Preset Applied", label .. " active.")
     end
 
-    addButton(PresetsForm, "Safe / Legit", "M1 0.34s | M2 0.50s | Hold 0.18s | Ult 0.40s", "Apply", function()
-        applyCombatPreset("Safe / Legit", 0.34, 0.50, 0.18, 0.40, 7.5, 7.0, 6.0)
+    addButton(PresetsForm, "Safe / Legit", "M1 0.29s | M2 0.46s | Hold 0.15s | Ult 0.36s", "Apply", function()
+        applyCombatPreset("Safe / Legit", 0.29, 0.46, 0.15, 0.36, 7.5, 7.0, 6.0)
     end)
-    addButton(PresetsForm, "Balanced (Default)", "M1 0.30s | M2 0.46s | Hold 0.16s | Ult 0.36s", "Apply", function()
-        applyCombatPreset("Balanced", 0.30, 0.46, 0.16, 0.36, 8.5, 8.0, 6.5)
+    addButton(PresetsForm, "Balanced (Default)", "M1 0.26s | M2 0.42s | Hold 0.13s | Ult 0.32s", "Apply", function()
+        applyCombatPreset("Balanced", 0.26, 0.42, 0.13, 0.32, 8.5, 8.0, 6.5)
     end)
-    addButton(PresetsForm, "Aggressive / Fast", "M1 0.24s | M2 0.40s | Hold 0.13s | Ult 0.30s", "Apply", function()
-        applyCombatPreset("Aggressive", 0.24, 0.40, 0.13, 0.30, 9.5, 9.0, 7.5)
+    addButton(PresetsForm, "Aggressive / Fast", "M1 0.22s | M2 0.38s | Hold 0.11s | Ult 0.28s", "Apply", function()
+        applyCombatPreset("Aggressive", 0.22, 0.38, 0.11, 0.28, 9.5, 9.0, 7.5)
     end)
 
     -- TAB 3: VISUALS
@@ -2385,9 +2581,8 @@ do
         end
     end)
 
-    addToggle(BlatantForm, "Infinite Ability Energy", "Immediately refills AbilityEnergy to 100% once when it hits 0.", "InfiniteAbility", function(v)
-        local abilityObj = CharacterData and CharacterData:FindFirstChild("AbilityEnergy")
-        syncAbilityWatcher(v and abilityObj or nil)
+    addToggle(BlatantForm, "Infinite Ability Energy", "Immediately refills AbilityEnergy to 100% once when it hits 0.", "InfiniteAbility", function()
+        syncCurrentAbilityWatcher()
     end)
 
     -- TAB 5: SETTINGS
@@ -2406,8 +2601,7 @@ do
 
     addButton(ConfigForm, "Load Saved Settings", "Restores configuration from RZOHub/ubg_config.json.", "Load", function()
         if loadConfigFromDisk() then
-            rangeCircle.Radius = Config.AutoDodgeDistance
-            rangeCircle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
+            syncRangeCircleGeometry(Config.AutoDodgeDistance)
             for key, handle in pairs(ControlSyncList) do
                 if Config[key] ~= nil and handle and handle.Set then
                     handle.Set(Config[key])
@@ -2416,7 +2610,7 @@ do
             if Occupied and Occupied:FindFirstChild("ReverseInputs") then
                 setPropertyLock(Occupied.ReverseInputs, Config.NoReverseInputs and false or nil)
             end
-            syncAbilityWatcher(Config.InfiniteAbility and (CharacterData and CharacterData:FindFirstChild("AbilityEnergy")) or nil)
+            syncCurrentAbilityWatcher()
             pcall(function() Window.UIBlur = Config.UIBlur end)
             pcall(function() Window.Dropshadow = Config.Dropshadow end)
             setFloatingIconVisible(Config.ShowToggleIcon)
@@ -2490,11 +2684,22 @@ local function bindPlayerState(stateFolder)
     if not stateFolder then return end
     myState = stateFolder
 
-    for _, key in ipairs({ "ReverseInputs", "LockedOn", "MyStyle", "OccupiedAdded", "CharDataAdded", "StateParts", "AttackingEnd" }) do
+    for _, key in ipairs({ "ReverseInputs", "LockedOn", "MyStyle", "OccupiedAdded", "CharDataAdded", "StateParts", "AttackingEnd", "StunWatch", "HitstunWatch", "RagdollWatch" }) do
         if Connections[key] then
             pcall(function() Connections[key]:Disconnect() end)
             Connections[key] = nil
         end
+    end
+
+    local function bindHitCancelWatcher(connKey, child)
+        if child.Value == true and onLocalPlayerGotHit then
+            onLocalPlayerGotHit()
+        end
+        trackConn(connKey, child.Changed:Connect(function(isHit)
+            if isHit == true and onLocalPlayerGotHit then
+                onLocalPlayerGotHit()
+            end
+        end))
     end
 
     local function bindOccupiedChild(child)
@@ -2514,21 +2719,41 @@ local function bindPlayerState(stateFolder)
             refreshOpponentCache()
         elseif child.Name == "Stunned" then
             cachedStunnedObj = child
+            bindHitCancelWatcher("StunWatch", child)
         elseif child.Name == "Hitstun" or child.Name == "Staggered" or child.Name == "Stun" then
             cachedHitstunObj = child
+            bindHitCancelWatcher("HitstunWatch", child)
         elseif child.Name == "Ragdolled" then
             cachedRagdollObj = child
+            bindHitCancelWatcher("RagdollWatch", child)
         elseif child.Name == "Dashing" then
             cachedDashingObj = child
         elseif child.Name == "Attacking" then
             cachedAttackingObj = child
             trackConn("AttackingEnd", child.Changed:Connect(function(isAttacking)
-                if not isAttacking and isHoldingM1 and Config.PerfectPunch then
+                if isAttacking then
+                    local now = os.clock()
+                    if Config.PerfectPunch
+                        and not isMenuOpen
+                        and (now - lastScriptPunchFireClock) >= 0.14
+                        and not isHoldingM2
+                        and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC
+                        and not (myChar and myChar:GetAttribute("HoldingHeavy") == true)
+                        and not (Occupied and Occupied:FindFirstChild("HoldingHeavy") and Occupied.HoldingHeavy.Value == true)
+                    then
+                        lastManualM1Clock = now
+                        if tryStartMobileM1Hold then
+                            tryStartMobileM1Hold()
+                        end
+                    end
+                elseif isHoldingM1 and Config.PerfectPunch then
                     task.defer(tryChainPunch)
                 end
             end))
         elseif child.Name == "Blocking" then
             cachedBlockingObj = child
+        elseif child.Name == "AbilityEnergy" then
+            syncCurrentAbilityWatcher()
         end
     end
 
@@ -2538,7 +2763,7 @@ local function bindPlayerState(stateFolder)
         elseif child.Name == "BlockHealth" or child.Name == "Guard" or child.Name == "Block" or child.Name == "Shield" then
             cachedBlockObj = child
         elseif child.Name == "AbilityEnergy" then
-            syncAbilityWatcher(Config.InfiniteAbility and child or nil)
+            syncCurrentAbilityWatcher()
         end
     end
 
@@ -2550,6 +2775,9 @@ local function bindPlayerState(stateFolder)
             trackConn("MyStyle", styleVal.Changed:Connect(function(newStyle)
                 cachedMyStyleLower = tostring(newStyle):lower()
             end))
+        end
+        if folder:FindFirstChild("AbilityEnergy") then
+            syncCurrentAbilityWatcher()
         end
     end
 
@@ -2600,6 +2828,7 @@ local function bindPlayerState(stateFolder)
     end))
 
     refreshOpponentCache()
+    syncCurrentAbilityWatcher()
     if updateTelemetryUI then
         updateTelemetryUI()
     end
@@ -2615,6 +2844,7 @@ end))
 
 trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
     if cancelPendingDodge then cancelPendingDodge() end
+    if cancelPendingFeintCounter then cancelPendingFeintCounter() end
     stopPerfectPunchChain()
     isHoldingM2 = false
     lastManualM1Clock = 0
@@ -2622,55 +2852,448 @@ trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
     lastSpamClock = 0
     myChar = char
     myHrp = char:WaitForChild("HumanoidRootPart", 5)
+    myHum = char:FindFirstChildOfClass("Humanoid")
     setupRangeCircleAdornee()
     applyCameraSettings()
+    syncCurrentAbilityWatcher()
 end))
 
 -- =============================================================================
--- SPAM M1 & MANUAL INPUT HOOKS + ATTACK INTERCEPTION ENGINE
+-- SPAM M1 HOLD-CHAIN (ANDROID TOUCH / LIGHT UI, PC MOUSE, HARDWARE CONTROLLER)
 -- =============================================================================
-trackConn("PerfectPunchBegan", UserInputService.InputBegan:Connect(function(input, gp)
-    if not isRunning or gp or isMenuOpen then return end
-    local now = os.clock()
-    if input.UserInputType == Enum.UserInputType.MouseButton2 then
-        isHoldingM2 = true
-        lastManualM2Clock = now
-        stopPerfectPunchChain()
-        return
+do
+    local HOLD_TO_SPAM_DELAY_SEC = 0.18
+    local MOBILE_TOUCH_LATCH_WINDOW_SEC = 2.00
+
+    local activeTouches = {}
+    local activeGamepadInputs = {}
+    local heldHeavyTouchInput = nil
+    local pendingArmTouchInput = nil
+    local holdArmThread = nil
+    local holdArmGen = 0
+    local hookedUiButtons = setmetatable({}, { __mode = "k" })
+
+    cancelHoldArmThread = function()
+        holdArmGen = holdArmGen + 1
+        pendingArmTouchInput = nil
+        if holdArmThread then
+            pcall(task.cancel, holdArmThread)
+            holdArmThread = nil
+        end
     end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+
+    local function isTouchLikeOrClick(input)
+        local ut = input and input.UserInputType
+        return ut == Enum.UserInputType.Touch
+            or ut == Enum.UserInputType.MouseButton1
+    end
+
+    local function classifyUiRoleByText(textLower)
+        if not textLower or textLower == "" then return nil end
+        if string.find(textLower, "thumbstick", 1, true)
+            or string.find(textLower, "joystick", 1, true)
+            or string.find(textLower, "jump", 1, true)
+            or string.find(textLower, "dash", 1, true)
+            or string.find(textLower, "dodge", 1, true)
+            or string.find(textLower, "block", 1, true)
+            or string.find(textLower, "guard", 1, true)
+            or string.find(textLower, "feint", 1, true)
+            or string.find(textLower, "special", 1, true)
+            or string.find(textLower, "ability", 1, true)
+            or string.find(textLower, "ult", 1, true)
+            or string.find(textLower, "emote", 1, true)
+            or string.find(textLower, "chat", 1, true)
+        then
+            return "ignored"
+        end
+        if string.find(textLower, "heavy", 1, true) or string.find(textLower, "m2", 1, true) then
+            return "heavy"
+        end
+        if string.find(textLower, "light", 1, true)
+            or string.find(textLower, "punch", 1, true)
+            or string.find(textLower, "m1", 1, true)
+            or string.find(textLower, "jab", 1, true)
+            or string.find(textLower, "attack", 1, true)
+        then
+            return "light"
+        end
+        return nil
+    end
+
+    local function classifyGuiObject(guiObj, rootStop, scanDescendants)
+        local role = classifyUiRoleByText(guiObj.Name:lower())
+        if role then return role end
+        if guiObj:IsA("TextButton") or guiObj:IsA("TextLabel") then
+            role = classifyUiRoleByText(tostring(guiObj.Text or ""):lower())
+            if role then return role end
+        end
+        if scanDescendants then
+            for _, desc in ipairs(guiObj:GetDescendants()) do
+                local dRole = classifyUiRoleByText(desc.Name:lower())
+                if dRole then return dRole end
+                if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+                    dRole = classifyUiRoleByText(tostring(desc.Text or ""):lower())
+                    if dRole then return dRole end
+                end
+            end
+        end
+        local cur = guiObj.Parent
+        for _ = 1, 3 do
+            if not cur or cur == rootStop or cur:IsA("ScreenGui") then break end
+            local pRole = classifyUiRoleByText(cur.Name:lower())
+            if pRole then return pRole end
+            cur = cur.Parent
+        end
+        return nil
+    end
+
+    local function classifyTouchGuiAtPos(pos)
+        local ok, playerGui = pcall(function()
+            return LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        end)
+        if not ok or not playerGui then
+            return false, false, false
+        end
+
+        local okObjs, objs = pcall(function()
+            return playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)
+        end)
+        if not okObjs or type(objs) ~= "table" then
+            return false, false, false
+        end
+
+        local foundLight = false
+        for _, guiObj in ipairs(objs) do
+            local role = classifyGuiObject(guiObj, playerGui, guiObj:IsA("GuiButton"))
+            if role == "ignored" then
+                return true, false, false
+            elseif role == "heavy" then
+                return true, false, true
+            elseif role == "light" then
+                foundLight = true
+            end
+        end
+        return false, foundLight, false
+    end
+
+    local function activateSpamNow(touchInput, hwInput)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then return end
+
+        if touchInput then
+            local st = touchInput.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                return
+            end
+            heldTouchInput = touchInput
+            heldHardwareInput = nil
+        elseif hwInput then
+            local st = hwInput.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                return
+            end
+            heldTouchInput = nil
+            heldHardwareInput = hwInput
+        else
+            heldTouchInput = nil
+            heldHardwareInput = nil
+        end
+
+        if isPunchHoldInputDead() then
+            stopPerfectPunchChain()
+            return
+        end
+
         lastManualM1Clock = now
-        lastPunchAttempt = now
-        if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+        if not isHoldingM1 then
             isHoldingM1 = true
-            lastSpamClock = now
+            lastSpamClock = 0
+            tryChainPunch()
             startPerfectPunchLoop()
         end
     end
-end))
 
-trackConn("PerfectPunchEnded", UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        stopPerfectPunchChain()
-    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-        isHoldingM2 = false
+    local function armHoldToSpam(touchInput, hwInput, remainingWaitSec)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen or isHoldingM1 then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then return end
+
+        local waitSec = tonumber(remainingWaitSec) or HOLD_TO_SPAM_DELAY_SEC
+        if waitSec <= 0.01 then
+            activateSpamNow(touchInput, hwInput)
+            return
+        end
+
+        cancelHoldArmThread()
+        pendingArmTouchInput = touchInput
+        local armToken = holdArmGen
+        holdArmThread = task.delay(waitSec, function()
+            holdArmThread = nil
+            pendingArmTouchInput = nil
+            if armToken ~= holdArmGen or not isRunning or not Config.PerfectPunch or isMenuOpen then
+                return
+            end
+            if touchInput and not activeTouches[touchInput] then
+                return
+            end
+            activateSpamNow(touchInput, hwInput)
+        end)
     end
-end))
 
-trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
-    isHoldingM2 = false
-    stopPerfectPunchChain()
-end))
+    local function findBestHeldTouch(now)
+        local bestInput = nil
+        local bestClock = -1
+        for touchObj, info in pairs(activeTouches) do
+            local st = touchObj.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                activeTouches[touchObj] = nil
+            elseif not info.ignored and (now - info.start) <= MOBILE_TOUCH_LATCH_WINDOW_SEC then
+                if info.start > bestClock then
+                    bestClock = info.start
+                    bestInput = touchObj
+                end
+            end
+        end
+        return bestInput, bestClock
+    end
+
+    local function findBestGamepadInput(now)
+        local bestInput = nil
+        local bestClock = -1
+        for gpObj, startClk in pairs(activeGamepadInputs) do
+            local st = gpObj.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                activeGamepadInputs[gpObj] = nil
+            elseif (now - startClk) <= MOBILE_TOUCH_LATCH_WINDOW_SEC then
+                if startClk > bestClock then
+                    bestClock = startClk
+                    bestInput = gpObj
+                end
+            end
+        end
+        return bestInput, bestClock
+    end
+
+    tryStartMobileM1Hold = function(explicitTouch)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then return end
+
+        if explicitTouch then
+            local info = activeTouches[explicitTouch]
+            local heldSec = info and (now - info.start) or 0
+            local rem = math.max(0, HOLD_TO_SPAM_DELAY_SEC - heldSec)
+            armHoldToSpam(explicitTouch, nil, rem)
+            return
+        end
+
+        if heldTouchInput and activeTouches[heldTouchInput] then
+            if isHoldingM1 then return end
+            local info = activeTouches[heldTouchInput]
+            armHoldToSpam(heldTouchInput, nil, math.max(0, HOLD_TO_SPAM_DELAY_SEC - (now - info.start)))
+            return
+        end
+
+        local bestTouch, touchClk = findBestHeldTouch(now)
+        if bestTouch then
+            local rem = math.max(0, HOLD_TO_SPAM_DELAY_SEC - (now - touchClk))
+            armHoldToSpam(bestTouch, nil, rem)
+            return
+        end
+
+        local bestGp, gpClk = findBestGamepadInput(now)
+        if bestGp then
+            local rem = math.max(0, HOLD_TO_SPAM_DELAY_SEC - (now - gpClk))
+            armHoldToSpam(nil, bestGp, rem)
+        end
+    end
+
+    local function bindMobileCombatButton(btn)
+        if not btn or hookedUiButtons[btn] or not btn:IsA("GuiButton") then return end
+        local role = classifyGuiObject(btn, LocalPlayer:FindFirstChildOfClass("PlayerGui"), true)
+        if role ~= "light" and role ~= "heavy" then return end
+        hookedUiButtons[btn] = true
+
+        trackConn(nil, btn.InputBegan:Connect(function(input)
+            if not isRunning or isMenuOpen or not isTouchLikeOrClick(input) then return end
+            local now = os.clock()
+            if role == "heavy" then
+                heldHeavyTouchInput = input
+                isHoldingM2 = true
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+                return
+            end
+            if input.UserInputType == Enum.UserInputType.Touch then
+                activeTouches[input] = { start = now, ignored = false, isLightBtn = true, armed = true }
+                lastManualM1Clock = now
+                lastPunchAttempt = now
+                if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+                    armHoldToSpam(input, nil, HOLD_TO_SPAM_DELAY_SEC)
+                end
+            elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+                lastManualM1Clock = now
+                lastPunchAttempt = now
+                if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+                    armHoldToSpam(nil, input, HOLD_TO_SPAM_DELAY_SEC)
+                end
+            end
+        end))
+    end
+
+    do
+        local okPg, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5) end)
+        if okPg and pg then
+            for _, inst in ipairs(pg:GetDescendants()) do
+                if inst:IsA("GuiButton") then
+                    bindMobileCombatButton(inst)
+                end
+            end
+            trackConn("MobileUiScan", pg.DescendantAdded:Connect(function(inst)
+                if inst:IsA("GuiButton") then
+                    task.defer(bindMobileCombatButton, inst)
+                end
+            end))
+        end
+    end
+
+    local function releaseTouchInput(input)
+        activeTouches[input] = nil
+        if heldHeavyTouchInput == input then
+            heldHeavyTouchInput = nil
+            isHoldingM2 = false
+        end
+        if heldTouchInput == input then
+            stopPerfectPunchChain()
+        elseif pendingArmTouchInput == input or (holdArmThread and next(activeTouches) == nil) then
+            cancelHoldArmThread()
+        end
+    end
+
+    local function isGamepadType(ut)
+        return ut == Enum.UserInputType.Gamepad1
+            or ut == Enum.UserInputType.Gamepad2
+            or ut == Enum.UserInputType.Gamepad3
+            or ut == Enum.UserInputType.Gamepad4
+    end
+
+    trackConn("PerfectPunchBegan", UserInputService.InputBegan:Connect(function(input, gp)
+        if not isRunning then return end
+        local now = os.clock()
+
+        if input.UserInputType == Enum.UserInputType.Touch then
+            if isMenuOpen then return end
+            local existing = activeTouches[input]
+            if existing and existing.armed then
+                return
+            end
+            local ignored, isLightBtn, isHeavyBtn = classifyTouchGuiAtPos(input.Position)
+            if isHeavyBtn then
+                activeTouches[input] = { start = now, ignored = true }
+                heldHeavyTouchInput = input
+                isHoldingM2 = true
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+                return
+            end
+            if not existing then
+                activeTouches[input] = { start = now, ignored = ignored, isLightBtn = isLightBtn }
+            end
+            if not ignored and isLightBtn and Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+                activeTouches[input].armed = true
+                lastManualM1Clock = now
+                lastPunchAttempt = now
+                armHoldToSpam(input, nil, HOLD_TO_SPAM_DELAY_SEC)
+            end
+            return
+        end
+
+        if gp or isMenuOpen then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isHoldingM2 = true
+            lastManualM2Clock = now
+            stopPerfectPunchChain()
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            lastManualM1Clock = now
+            lastPunchAttempt = now
+            if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+                armHoldToSpam(nil, input, HOLD_TO_SPAM_DELAY_SEC)
+            end
+            return
+        end
+        if isGamepadType(input.UserInputType) then
+            activeGamepadInputs[input] = now
+        end
+    end))
+
+    if TryPunch and TryPunch.Event then
+        trackConn("MobileTryPunch", TryPunch.Event:Connect(function()
+            if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+            local now = os.clock()
+            if (now - lastScriptPunchFireClock) < 0.06 then return end
+            lastManualM1Clock = now
+            lastPunchAttempt = now
+            if not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+                tryStartMobileM1Hold()
+            end
+        end))
+    end
+
+    trackConn("PerfectPunchEnded", UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            releaseTouchInput(input)
+        elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+            stopPerfectPunchChain()
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isHoldingM2 = false
+        elseif isGamepadType(input.UserInputType) then
+            activeGamepadInputs[input] = nil
+            if heldHardwareInput == input then
+                stopPerfectPunchChain()
+            end
+        end
+    end))
+
+    if UserInputService.TouchEnded then
+        trackConn("PerfectPunchTouchEnd", UserInputService.TouchEnded:Connect(function(input)
+            releaseTouchInput(input)
+        end))
+    end
+
+    trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
+        table.clear(activeTouches)
+        table.clear(activeGamepadInputs)
+        heldHeavyTouchInput = nil
+        isHoldingM2 = false
+        stopPerfectPunchChain()
+    end))
+end
 
 do
     local dodgeGeneration = 0
+    local feintCounterGen = 0
+    local activeFeintThread = nil
     local lastCountedDodgeToken = -1
+    local lastDispatchedDodgeToken = -1
+    local lastAutoDashClock = 0
+    local lastLocalHitClock = 0
+    local lastOppFeintClock = 0
+    local lastFeintCounterClock = 0
+    local lastPingRefreshClock = 0
+    local lastAcceptedPacketSig = nil
+    local lastAcceptedPacketClock = 0
     local activeHeavyAnimConn = nil
     local MAX_FEATURE_RANGE = 15.0
     local MAX_HELD_HEAVY_SEC = 2.0
     local M1_LUNGE_GRACE_STUDS = 2.0
     local M2_LUNGE_GRACE_STUDS = 3.0
-    local MAX_HITSTUN_WAIT_SEC = 0.85
+    local MAX_FEINT_COUNTER_WAIT_SEC = 0.22
+    local DUPLICATE_PACKET_WINDOW_SEC = 0.10
+    local FEINT_COUNTER_DEDUP_SEC = 0.20
+    local MIN_AUTO_DASH_GAP_SEC = 0.22
 
     local IGNORED_ANIM_TOKENS = {
         "idle", "walk", "run", "jump", "fall", "climb", "swim",
@@ -2702,6 +3325,33 @@ do
             activeDodgeThread = nil
         end
         cleanupHeavyAnimConn()
+    end
+
+    cancelPendingFeintCounter = function()
+        feintCounterGen = feintCounterGen + 1
+        if activeFeintThread then
+            pcall(task.cancel, activeFeintThread)
+            activeFeintThread = nil
+        end
+    end
+
+    local function isOpponentFeinting(attackerChar, oppOccupied)
+        if attackerChar then
+            for _, attrName in ipairs({ "Feint", "Feinting", "IsFeint", "Feinted" }) do
+                if attackerChar:GetAttribute(attrName) == true then
+                    return true
+                end
+            end
+        end
+        if oppOccupied then
+            for _, childName in ipairs({ "Feint", "Feinting", "IsFeint", "Feinted" }) do
+                local child = oppOccupied:FindFirstChild(childName)
+                if child and child:IsA("BoolValue") and child.Value == true then
+                    return true
+                end
+            end
+        end
+        return false
     end
 
     local function isActionAnimPriority(track)
@@ -2828,38 +3478,116 @@ do
         return false
     end
 
-    local function executeScheduledDodge(token, attackerCharacter, retriesLeft)
-        if token ~= dodgeGeneration or not isRunning or not Config.AutoDodge then
+    local function triggerFeintCounter(attackerCharacter, eventClock)
+        if not isRunning or not Config.AntiFeint then return end
+        local now = eventClock or os.clock()
+        if (now - lastFeintCounterClock) < FEINT_COUNTER_DEDUP_SEC then
+            return
+        end
+
+        local function tryInRange()
+            if not attackerCharacter or not attackerCharacter.Parent then return false end
+            if not myHrp or not myHrp.Parent then
+                myChar = LocalPlayer.Character
+                myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+                myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+                if not myHrp then return false end
+            end
+            local oppHrp = (attackerCharacter == cachedOpponent and cachedOppHrp and cachedOppHrp.Parent)
+                and cachedOppHrp
+                or attackerCharacter:FindFirstChild("HumanoidRootPart")
+            if not oppHrp or not oppHrp.Parent then return false end
+            if not Config.EnforceDistance then return true end
+            return getHorizontalDistance(myHrp.Position, oppHrp.Position) <= Config.AntiFeintDistance
+        end
+
+        cancelPendingFeintCounter()
+        if not tryInRange() then return end
+
+        if canCounterNow() then
+            lastFeintCounterClock = os.clock()
+            sessionFeints = sessionFeints + 1
+            fireM1Punch()
+            return
+        end
+
+        if isHoldingM2 or (os.clock() - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then
+            return
+        end
+
+        local fGen = feintCounterGen
+        local startClock = os.clock()
+        local oppState = States:FindFirstChild(attackerCharacter.Name)
+        local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
+
+        activeFeintThread = task.spawn(function()
+            while isRunning and fGen == feintCounterGen and Config.AntiFeint do
+                if (os.clock() - startClock) >= MAX_FEINT_COUNTER_WAIT_SEC then
+                    break
+                end
+                if isOpponentIncapacitated(oppOccupied) or isHoldingM2 then
+                    break
+                end
+                if not tryInRange() then
+                    break
+                end
+                if canCounterNow() then
+                    if (os.clock() - lastFeintCounterClock) >= FEINT_COUNTER_DEDUP_SEC then
+                        lastFeintCounterClock = os.clock()
+                        sessionFeints = sessionFeints + 1
+                        fireM1Punch()
+                    end
+                    break
+                end
+                RunService.Heartbeat:Wait()
+            end
+            if fGen == feintCounterGen then
+                activeFeintThread = nil
+            end
+        end)
+    end
+
+    onLocalPlayerGotHit = function()
+        lastLocalHitClock = os.clock()
+        cancelPendingDodge()
+    end
+
+    local function executeScheduledDodge(token, attackerCharacter, scheduledAt)
+        if activeDodgeThread then
             activeDodgeThread = nil
+        end
+        if token ~= dodgeGeneration or token == lastDispatchedDodgeToken or not isRunning or not Config.AutoDodge then
+            return
+        end
+        if (scheduledAt or 0) <= lastOppFeintClock or (scheduledAt or 0) < lastLocalHitClock then
             return
         end
         if cachedOpponent and cachedOpponent ~= attackerCharacter then
-            activeDodgeThread = nil
+            return
+        end
+        if isLocalPlayerStunned() or isLocalPlayerDashing() then
+            return
+        end
+        if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then
+            return
+        end
+        if (os.clock() - lastAutoDashClock) < MIN_AUTO_DASH_GAP_SEC then
             return
         end
 
         local oppState = attackerCharacter and States:FindFirstChild(attackerCharacter.Name)
         local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
-
-        local waitStart = os.clock()
-        while isRunning and token == dodgeGeneration do
-            if not attackerCharacter or not attackerCharacter.Parent or isOpponentIncapacitated(oppOccupied) then
-                activeDodgeThread = nil
-                return
+        if not attackerCharacter or not attackerCharacter.Parent
+            or isOpponentInterrupted(oppOccupied)
+            or isOpponentFeinting(attackerCharacter, oppOccupied)
+        then
+            if isOpponentFeinting(attackerCharacter, oppOccupied) then
+                lastOppFeintClock = os.clock()
+                flashAttackTelegraph(TELEGRAPH.Feint, 0.30)
+                triggerFeintCounter(attackerCharacter, lastOppFeintClock)
             end
-            local blocked = isLocalPlayerStunned()
-                or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
-                or isLocalPlayerDashing()
-            if not blocked or (os.clock() - waitStart) >= MAX_HITSTUN_WAIT_SEC then
-                break
-            end
-            RunService.Heartbeat:Wait()
+            return
         end
-
-        activeDodgeThread = nil
-        if token ~= dodgeGeneration or not isRunning or not Config.AutoDodge then return end
-        if cachedOpponent and cachedOpponent ~= attackerCharacter then return end
-        if not attackerCharacter or not attackerCharacter.Parent or isOpponentIncapacitated(oppOccupied) then return end
 
         if not myHrp or not myHrp.Parent then
             myChar = LocalPlayer.Character
@@ -2875,22 +3603,20 @@ do
         end
         if not canExecuteDodge() then return end
 
+        lastDispatchedDodgeToken = token
+        dodgeGeneration = dodgeGeneration + 1
+        lastAutoDashClock = os.clock()
         if token ~= lastCountedDodgeToken then
             lastCountedDodgeToken = token
             sessionDodges = sessionDodges + 1
         end
         performDirectionalDodge(attackerCharacter)
-
-        local rem = tonumber(retriesLeft) or 0
-        if (isLocalPlayerStunned() or isLocalPlayerDashing()) and rem > 0 then
-            activeDodgeThread = task.delay(0.05, executeScheduledDodge, token, attackerCharacter, rem - 1)
-        end
     end
 
-    local function scheduleDodge(delaySec, attackerCharacter)
+    local function scheduleDodge(delaySec, attackerCharacter, scheduledAt)
         cancelPendingDodge()
         local token = dodgeGeneration
-        activeDodgeThread = task.delay(delaySec, executeScheduledDodge, token, attackerCharacter, 2)
+        activeDodgeThread = task.delay(delaySec, executeScheduledDodge, token, attackerCharacter, scheduledAt or os.clock())
     end
 
     local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
@@ -2918,6 +3644,7 @@ do
             local detectedHold = false
             local holdStartClock = 0
             local sawOppAttacking = false
+            local releaseConfirmed = false
             local trackTracker = {}
 
             while isRunning and token == dodgeGeneration do
@@ -2926,7 +3653,18 @@ do
                 if elapsed >= MAX_HELD_HEAVY_SEC then
                     break
                 end
-                if not attackerCharacter.Parent or isOpponentInterrupted(oppOccupied) then
+                if not attackerCharacter.Parent or isOpponentInterrupted(oppOccupied) or startTime < lastLocalHitClock or isLocalPlayerStunned() then
+                    dodgeGeneration = dodgeGeneration + 1
+                    cleanupHeavyAnimConn()
+                    activeDodgeThread = nil
+                    return
+                end
+                if startTime <= lastOppFeintClock or isOpponentFeinting(attackerCharacter, oppOccupied) then
+                    if isOpponentFeinting(attackerCharacter, oppOccupied) then
+                        lastOppFeintClock = now
+                        flashAttackTelegraph(TELEGRAPH.Feint, 0.30)
+                        triggerFeintCounter(attackerCharacter, now)
+                    end
                     dodgeGeneration = dodgeGeneration + 1
                     cleanupHeavyAnimConn()
                     activeDodgeThread = nil
@@ -2945,9 +3683,11 @@ do
                         holdStartClock = now
                         flashAttackTelegraph(TELEGRAPH.Hold, 0.90)
                     elseif lastSwingAnimClock > holdStartClock and (now - holdStartClock) >= 0.04 then
+                        releaseConfirmed = true
                         break
                     end
                 elseif detectedHold then
+                    releaseConfirmed = true
                     break
                 else
                     if sawOppAttacking and elapsed >= 0.18 and attackingVal and attackingVal.Value == false then
@@ -2958,7 +3698,7 @@ do
                     end
                     if elapsed >= normalDelaySec then
                         cleanupHeavyAnimConn()
-                        executeScheduledDodge(token, attackerCharacter, 2)
+                        executeScheduledDodge(token, attackerCharacter, startTime)
                         return
                     end
                 end
@@ -2968,18 +3708,63 @@ do
 
             cleanupHeavyAnimConn()
             if not isRunning or token ~= dodgeGeneration then return end
+            if not releaseConfirmed then
+                dodgeGeneration = dodgeGeneration + 1
+                activeDodgeThread = nil
+                return
+            end
 
             flashAttackTelegraph(TELEGRAPH.M2, 0.35)
             local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
-            activeDodgeThread = task.delay(releaseWait, executeScheduledDodge, token, attackerCharacter, 2)
+            activeDodgeThread = task.delay(releaseWait, executeScheduledDodge, token, attackerCharacter, startTime)
         end)
     end
 
     trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(payload)
         if type(payload) ~= "table" then return end
 
+        local rawBuf = payload[1]
+        local attackStr
+        if type(rawBuf) == "buffer" or typeof(rawBuf) == "buffer" then
+            local bLen = buffer.len(rawBuf)
+            if bLen < 6 then return end
+            local strLen = buffer.readu32(rawBuf, 2)
+            if strLen < 20 or (6 + strLen) > bLen then return end
+            attackStr = buffer.readstring(rawBuf, 6, strLen)
+        elseif type(rawBuf) == "string" then
+            attackStr = rawBuf
+        else
+            return
+        end
+
+        if not attackStr or #attackStr < 20 then return end
+
         local attackerCharacter = payload[2]
-        if not attackerCharacter or attackerCharacter == myChar then
+        if not attackerCharacter then return end
+
+        local oppState = States:FindFirstChild(attackerCharacter.Name)
+        local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
+
+        local isHeavy    = (string.byte(attackStr, 5) == 49) or isOpponentHeavyFlagged(attackerCharacter, oppOccupied)
+        local isUltimate = (string.byte(attackStr, 6) == 49)
+        local isFeint    = (string.byte(attackStr, 20) == 49) or isOpponentFeinting(attackerCharacter, oppOccupied)
+
+        if attackerCharacter == myChar then
+            local now = os.clock()
+            if isHeavy and not isUltimate then
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+            elseif not isHeavy and not isUltimate and not isFeint
+                and Config.PerfectPunch
+                and (now - lastScriptPunchFireClock) >= 0.12
+                and not isHoldingM2
+                and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC
+            then
+                lastManualM1Clock = now
+                if tryStartMobileM1Hold then
+                    tryStartMobileM1Hold()
+                end
+            end
             return
         end
 
@@ -3011,51 +3796,37 @@ do
         if not oppHrp then return end
 
         local currentDistance = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+        local pktNow = os.clock()
+        if (pktNow - lastPingRefreshClock) >= 0.50 then
+            lastPingRefreshClock = pktNow
+            refreshPingCache()
+        end
+        local pktSig = tostring(attackerCharacter) .. ":" .. (isHeavy and "1" or "0") .. (isUltimate and "1" or "0") .. (isFeint and "1" or "0")
+        if pktSig == lastAcceptedPacketSig and (pktNow - lastAcceptedPacketClock) < DUPLICATE_PACKET_WINDOW_SEC then
+            return
+        end
+        lastAcceptedPacketSig = pktSig
+        lastAcceptedPacketClock = pktNow
+
+        if isFeint then
+            lastOppFeintClock = pktNow
+            cancelPendingDodge()
+            if Config.EnforceDistance and currentDistance > MAX_FEATURE_RANGE then
+                return
+            end
+            flashAttackTelegraph(TELEGRAPH.Feint, 0.30)
+            triggerFeintCounter(attackerCharacter, pktNow)
+            return
+        end
+
+        cancelPendingFeintCounter()
         if Config.EnforceDistance and currentDistance > MAX_FEATURE_RANGE then
             return
         end
 
-        local rawBuf = payload[1]
-        local attackStr
-        if type(rawBuf) == "buffer" or typeof(rawBuf) == "buffer" then
-            local bLen = buffer.len(rawBuf)
-            if bLen < 6 then return end
-            local strLen = buffer.readu32(rawBuf, 2)
-            if strLen < 20 or (6 + strLen) > bLen then return end
-            attackStr = buffer.readstring(rawBuf, 6, strLen)
-        elseif type(rawBuf) == "string" then
-            attackStr = rawBuf
-        else
-            return
-        end
-
-        if not attackStr or #attackStr < 20 then return end
-
-        local oppState = States:FindFirstChild(attackerCharacter.Name)
-        local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
-
-        local isHeavy    = (string.byte(attackStr, 5) == 49) or isOpponentHeavyFlagged(attackerCharacter, oppOccupied)
-        local isUltimate = (string.byte(attackStr, 6) == 49)
-        local isFeint    = (string.byte(attackStr, 20) == 49)
-
-        if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" and not isFeint then
+        if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" then
             UseSpecial:Fire({ PushDirection = "Down" })
             UseSpecial:Fire({ PushDirection = "Up" })
-        end
-
-        if isFeint then
-            flashAttackTelegraph(TELEGRAPH.Feint, 0.30)
-            if not Config.AntiFeint then
-                return
-            end
-            cancelPendingDodge()
-
-            local inFeintRange = (not Config.EnforceDistance) or (currentDistance <= Config.AntiFeintDistance)
-            if inFeintRange and canCounterNow() then
-                sessionFeints = sessionFeints + 1
-                fireM1Punch()
-            end
-            return
         end
 
         local isHeavyAttack = isHeavy and not isUltimate
@@ -3092,7 +3863,7 @@ do
         if isHeavyAttack and Config.DetectHeldHeavy then
             scheduleHeldHeavyWatch(effDelay, attackerCharacter)
         else
-            scheduleDodge(effDelay, attackerCharacter)
+            scheduleDodge(effDelay, attackerCharacter, pktNow)
         end
     end))
 end
@@ -3117,6 +3888,7 @@ ENV.UNLOAD_RZOUBG = function()
     clearPropertyLocks()
     cleanupAbilityWatcher()
     if cancelPendingDodge then cancelPendingDodge() end
+    if cancelPendingFeintCounter then cancelPendingFeintCounter() end
     if rangeCircle then
         pcall(function() rangeCircle:Destroy() end)
     end
