@@ -1,6 +1,6 @@
 -- language: Lua, file: Script/untitledboxinggame.lua, runtime: Luau, target: Untitled Boxing Game (Roblox)
 -- =============================================================================
--- RZO HUB - Untitled Boxing Game (UBG) [CASCADE UI LIGHT/HD EDITION]
+-- rzi9ahub - Untitled Boxing Game (UBG) [CASCADE UI EDITION]
 -- UI Framework: Cascade UI Library (White & Obsidian Black HD Theme)
 -- Systems: Packet Interception, Directional Auto-Dodge, Anti-Feint, Auto-Counter,
 --          Perfect Punch (0.0-1.0ms M1 Chain), Ping-Adaptive & Style-Aware M2
@@ -98,6 +98,13 @@ local punchLoopGeneration = 0
 local lastPunchAttempt = 0
 local activeDodgeThread = nil
 local saveDebounceThread = nil
+local sessionStartClock = os.clock()
+local sessionDodges = 0
+local sessionFeints = 0
+local sessionHeavies = 0
+local lastCountedDodgeToken = -1
+local updateTelemetryUI = nil
+local cancelPendingDodge = nil
 
 local Connections = {}
 local PropertyLocks = {}
@@ -168,6 +175,9 @@ end
 
 -- Debounced config save prevents disk I/O stutter during slider drags
 local function scheduleSaveConfig()
+    if updateTelemetryUI and isMenuOpen then
+        task.defer(updateTelemetryUI)
+    end
     if saveDebounceThread then
         pcall(task.cancel, saveDebounceThread)
     end
@@ -293,10 +303,10 @@ if not uiOk then
 end
 
 if not uiOk or type(Cascade) ~= "table" then
-    warn("[RZO HUB] Failed to load Cascade UI:", lastLoadErr)
+    warn("[rzi9ahub] Failed to load Cascade UI:", lastLoadErr)
     pcall(function()
         StarterGui:SetCore("SendNotification", {
-            Title = "RZO HUB",
+            Title = "rzi9ahub",
             Text = "Failed to load Cascade UI: " .. lastLoadErr:sub(1, 90),
             Duration = 6,
         })
@@ -325,15 +335,16 @@ local function Icon(...)
     return Cascade.Symbols and Cascade.Symbols["boltFill"]
 end
 
--- Frosted Black Translucent Blur + Crisp White Glass Core (Cascade v1.4.0 Dark Theme tuned)
+-- Frosted Obsidian Glass + Crisp White Accents & Emerald Active Pill (Purple-free Cascade v1.4.0 Theme)
 local FrostedBlackWhiteAccent
 do
-    local WHITE_PURE   = Color3.fromHex("#FFFFFF")
-    local WHITE_SOFT   = Color3.fromHex("#E4E4E7")
-    local TOGGLE_ON    = Color3.fromHex("#D4D4D8")
-    local TOGGLE_OFF   = Color3.fromHex("#3F3F46")
-    local BTN_TOP      = Color3.fromHex("#27272A")
-    local BTN_BOTTOM   = Color3.fromHex("#121215")
+    local WHITE_PURE    = Color3.fromHex("#FFFFFF")
+    local WHITE_SOFT    = Color3.fromHex("#E4E4E7")
+    local EMERALD_PILL  = Color3.fromHex("#2C9670")
+    local TOGGLE_ON     = Color3.fromHex("#E4E4E7")
+    local TOGGLE_OFF    = Color3.fromHex("#3F3F46")
+    local BTN_TOP       = Color3.fromHex("#27272A")
+    local BTN_BOTTOM    = Color3.fromHex("#121215")
 
     local function buildFrostedDark()
         return {
@@ -341,11 +352,11 @@ do
             View             = Color3.fromHex("#101014"),
             ViewBorder       = WHITE_PURE,
             Sidebar          = Color3.fromHex("#07070A"),
-            Titlebar         = Color3.fromHex("#121216"),
+            Titlebar         = Color3.fromHex("#111115"),
             SwitchAccent     = WHITE_PURE,
-            Selection        = WHITE_SOFT,
+            Selection        = WHITE_PURE,
             SelectionStroke  = WHITE_PURE,
-            SelectionFocused = WHITE_PURE,
+            SelectionFocused = EMERALD_PILL,
             Toggle = {
                 SwitchOn  = TOGGLE_ON,
                 SwitchOff = TOGGLE_OFF,
@@ -382,19 +393,22 @@ do
             end
             if type(darkTheme.Controls) == "table" then
                 if darkTheme.Controls.Background and darkTheme.Controls.Background[2] then
-                    darkTheme.Controls.Background[2].Value = 0.28
+                    darkTheme.Controls.Background[2].Value = 0.26
                 end
                 if darkTheme.Controls.View and darkTheme.Controls.View[2] then
                     darkTheme.Controls.View[2].Value = 0.22
                 end
                 if darkTheme.Controls.Sidebar and darkTheme.Controls.Sidebar[2] then
-                    darkTheme.Controls.Sidebar[2].Value = 0.26
+                    darkTheme.Controls.Sidebar[2].Value = 0.24
                 end
                 if darkTheme.Controls.Titlebar and darkTheme.Controls.Titlebar[2] then
-                    darkTheme.Controls.Titlebar[2].Value = 0.18
+                    darkTheme.Controls.Titlebar[2].Value = 0.16
                 end
                 if darkTheme.Controls.ViewBorder and darkTheme.Controls.ViewBorder[2] then
-                    darkTheme.Controls.ViewBorder[2].Value = 0.84
+                    darkTheme.Controls.ViewBorder[2].Value = 0.86
+                end
+                if darkTheme.Controls.SelectionFocused and darkTheme.Controls.SelectionFocused[2] then
+                    darkTheme.Controls.SelectionFocused[2].Value = 0.12
                 end
                 if darkTheme.Controls.Separator and darkTheme.Controls.Separator.Background then
                     darkTheme.Controls.Separator.Background[1].Value = WHITE_PURE
@@ -420,27 +434,27 @@ local function polishCascadeInstance(inst)
 end
 
 local App = Cascade.New({
-    Name = "RZO HUB",
+    Name = "rzi9ahub",
     WindowPill = true,
     Theme = (Cascade.Themes and Cascade.Themes.Dark) or (Cascade.Themes and Cascade.Themes.Light),
     Accent = FrostedBlackWhiteAccent,
 })
 
-local WindowSize = UDim2.fromOffset(660, 440)
+local WindowSize = UDim2.fromOffset(780, 495)
 pcall(function()
     local cam = Workspace.CurrentCamera
     if cam then
         local vp = cam.ViewportSize
         WindowSize = UDim2.fromOffset(
-            math.clamp(math.floor(vp.X - 40), 420, 680),
-            math.clamp(math.floor(vp.Y - 40), 300, 460)
+            math.clamp(math.floor(vp.X - 40), 460, 800),
+            math.clamp(math.floor(vp.Y - 40), 320, 510)
         )
     end
 end)
 
 local Window = App:Window({
-    Title = "RZO HUB",
-    Subtitle = "Untitled Boxing Game",
+    Title = "Dashboard",
+    Subtitle = "Untitled Boxing Game • live session",
     Size = WindowSize,
     Searching = false,
     Resizable = true,
@@ -460,6 +474,227 @@ pcall(function()
     end
 end)
 
+-- Custom Cascade Visual Extensions (Brand Header, White Ambient Glow, Top Header Pills)
+local HeaderClockLbl = nil
+local function formatSessionClock(sec)
+    local total = math.max(0, math.floor(sec))
+    local h = math.floor(total / 3600)
+    local m = math.floor((total % 3600) / 60)
+    local s = total % 60
+    return string.format("%02d:%02d:%02d", h, m, s)
+end
+
+local function makeHeaderPill(parent, layoutOrder, iconAsset, iconColor, textStr, onClick)
+    local cls = onClick and "TextButton" or "Frame"
+    local pill = Instance.new(cls)
+    pill.Name = "HeaderPill"
+    pill.LayoutOrder = layoutOrder
+    pill.AutomaticSize = Enum.AutomaticSize.X
+    pill.Size = UDim2.fromOffset(0, 24)
+    pill.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
+    pill.BackgroundTransparency = 0.22
+    pill.BorderSizePixel = 0
+    if onClick then
+        pill.AutoButtonColor = false
+        pill.Text = ""
+    end
+    pill.Parent = parent
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = pill
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.88
+    stroke.Parent = pill
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingLeft = UDim.new(0, 8)
+    pad.PaddingRight = UDim.new(0, 9)
+    pad.Parent = pill
+
+    local lay = Instance.new("UIListLayout")
+    lay.FillDirection = Enum.FillDirection.Horizontal
+    lay.Padding = UDim.new(0, 5)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.VerticalAlignment = Enum.VerticalAlignment.Center
+    lay.Parent = pill
+
+    local ico = Instance.new("ImageLabel")
+    ico.Size = UDim2.fromOffset(12, 12)
+    ico.BackgroundTransparency = 1
+    ico.Image = iconAsset or ""
+    ico.ImageColor3 = iconColor or Color3.fromRGB(255, 255, 255)
+    ico.LayoutOrder = 1
+    ico.Parent = pill
+
+    local lbl = Instance.new("TextLabel")
+    lbl.AutomaticSize = Enum.AutomaticSize.X
+    lbl.Size = UDim2.fromOffset(0, 16)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextColor3 = Color3.fromRGB(228, 228, 231)
+    lbl.Text = textStr
+    lbl.LayoutOrder = 2
+    lbl.Parent = pill
+
+    if onClick then
+        trackConn(nil, pill.MouseButton1Click:Connect(onClick))
+    end
+    return lbl
+end
+
+pcall(function()
+    local st = Window.Structures
+    if not st then return end
+
+    -- Subtle pure white top-left corner glow inside Sidebar (replaces purple glow in reference)
+    local glowParent = (st.Sidebar and st.Sidebar:FindFirstChild("LayoutIgnore")) or st.SidebarMargins
+    if glowParent then
+        local glow = Instance.new("Frame")
+        glow.Name = "WhiteAmbientGlow"
+        glow.Size = UDim2.fromOffset(200, 148)
+        glow.Position = UDim2.fromOffset(0, 0)
+        glow.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        glow.BackgroundTransparency = 0
+        glow.BorderSizePixel = 0
+        glow.ZIndex = 0
+        glow.Parent = glowParent
+
+        local gc = Instance.new("UICorner")
+        gc.CornerRadius = UDim.new(0, 10)
+        gc.Parent = glow
+
+        local gg = Instance.new("UIGradient")
+        gg.Rotation = 45
+        gg.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.85),
+            NumberSequenceKeypoint.new(0.45, 0.94),
+            NumberSequenceKeypoint.new(1, 1.0),
+        })
+        gg.Parent = glow
+    end
+
+    -- Tighten macOS traffic-light bar and insert rzi9ahub Brand Header above sidebar sections
+    if st.Toolbar then
+        st.Toolbar.Size = UDim2.new(1, 0, 0, 40)
+    end
+    if st.SidebarList then
+        st.SidebarList.Position = UDim2.fromOffset(0, 40)
+        st.SidebarList.Size = UDim2.new(1, 0, 1, -40)
+
+        local brandFrame = Instance.new("Frame")
+        brandFrame.Name = "BrandHeader"
+        brandFrame.LayoutOrder = -100
+        brandFrame.Size = UDim2.new(1, 0, 0, 52)
+        brandFrame.BackgroundTransparency = 1
+        brandFrame.BorderSizePixel = 0
+        brandFrame.Parent = st.SidebarList
+
+        local brandPad = Instance.new("UIPadding")
+        brandPad.PaddingLeft = UDim.new(0, 6)
+        brandPad.PaddingRight = UDim.new(0, 6)
+        brandPad.PaddingBottom = UDim.new(0, 6)
+        brandPad.Parent = brandFrame
+
+        local emblem = Instance.new("Frame")
+        emblem.Size = UDim2.fromOffset(34, 34)
+        emblem.Position = UDim2.fromOffset(0, 4)
+        emblem.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        emblem.BackgroundTransparency = 0.04
+        emblem.BorderSizePixel = 0
+        emblem.Parent = brandFrame
+
+        local ec = Instance.new("UICorner")
+        ec.CornerRadius = UDim.new(0, 8)
+        ec.Parent = emblem
+
+        local es = Instance.new("UIStroke")
+        es.Thickness = 1
+        es.Color = Color3.fromRGB(255, 255, 255)
+        es.Transparency = 0.35
+        es.Parent = emblem
+
+        local eg = Instance.new("UIGradient")
+        eg.Rotation = 125
+        eg.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(205, 205, 212)),
+        })
+        eg.Parent = emblem
+
+        local emblemText = Instance.new("TextLabel")
+        emblemText.Size = UDim2.fromScale(1, 1)
+        emblemText.BackgroundTransparency = 1
+        emblemText.Font = Enum.Font.GothamBlack
+        emblemText.TextSize = 15
+        emblemText.TextColor3 = Color3.fromRGB(9, 9, 12)
+        emblemText.Text = "r9"
+        emblemText.Parent = emblem
+
+        local brandTitle = Instance.new("TextLabel")
+        brandTitle.Position = UDim2.fromOffset(44, 4)
+        brandTitle.Size = UDim2.new(1, -46, 0, 18)
+        brandTitle.BackgroundTransparency = 1
+        brandTitle.Font = Enum.Font.GothamBold
+        brandTitle.TextSize = 15
+        brandTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+        brandTitle.TextXAlignment = Enum.TextXAlignment.Left
+        brandTitle.TextTruncate = Enum.TextTruncate.AtEnd
+        brandTitle.Text = "rzi9ahub"
+        brandTitle.Parent = brandFrame
+
+        local brandSub = Instance.new("TextLabel")
+        brandSub.Position = UDim2.fromOffset(44, 22)
+        brandSub.Size = UDim2.new(1, -46, 0, 14)
+        brandSub.BackgroundTransparency = 1
+        brandSub.Font = Enum.Font.GothamMedium
+        brandSub.TextSize = 11
+        brandSub.TextColor3 = Color3.fromRGB(161, 161, 170)
+        brandSub.TextXAlignment = Enum.TextXAlignment.Left
+        brandSub.TextTruncate = Enum.TextTruncate.AtEnd
+        brandSub.Text = "Untitled Boxing Game"
+        brandSub.Parent = brandFrame
+
+        local sep = Instance.new("Frame")
+        sep.AnchorPoint = Vector2.new(0, 1)
+        sep.Position = UDim2.fromScale(0, 1)
+        sep.Size = UDim2.new(1, 0, 0, 1)
+        sep.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        sep.BackgroundTransparency = 0.90
+        sep.BorderSizePixel = 0
+        sep.Parent = brandFrame
+    end
+
+    -- Top-right status chips in Titlebar.Trailing (version, brand pill, live session clock)
+    local trailing = st.Titlebar and st.Titlebar.Trailing
+    if trailing then
+        trailing.AutomaticSize = Enum.AutomaticSize.X
+        local strip = Instance.new("Frame")
+        strip.Name = "HeaderPillsStrip"
+        strip.AutomaticSize = Enum.AutomaticSize.X
+        strip.Size = UDim2.new(0, 0, 0, 26)
+        strip.BackgroundTransparency = 1
+        strip.Parent = trailing
+
+        local stripLayout = Instance.new("UIListLayout")
+        stripLayout.FillDirection = Enum.FillDirection.Horizontal
+        stripLayout.Padding = UDim.new(0, 6)
+        stripLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        stripLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+        stripLayout.Parent = strip
+
+        makeHeaderPill(strip, 1, Icon("tagFill", "tag"), Color3.fromRGB(218, 175, 110), "v2.0")
+        makeHeaderPill(strip, 2, Icon("link", "sparkles"), Color3.fromRGB(255, 255, 255), "rzi9ahub", function()
+            notifyUser("rzi9ahub", "Untitled Boxing Game active.")
+        end)
+        HeaderClockLbl = makeHeaderPill(strip, 3, Icon("clock", "timer"), Color3.fromRGB(161, 161, 170), "00:00:00")
+    end
+end)
+
 -- =============================================================================
 -- MODAL MOUSE UNLOCKER (ACTIVE ONLY WHILE MENU IS OPEN)
 -- =============================================================================
@@ -469,7 +704,6 @@ local modalBtn = nil
 local settingMouseState = false
 local savedMouseIconEnabled = UserInputService.MouseIconEnabled
 local savedMouseBehavior = UserInputService.MouseBehavior
-local updateTelemetryUI = nil
 
 do
     local ok, pGui = pcall(function()
@@ -638,10 +872,10 @@ do
     local letter = Instance.new("TextLabel")
     letter.Size = UDim2.fromScale(1, 1)
     letter.BackgroundTransparency = 1
-    letter.Text = "R"
+    letter.Text = "r9"
     letter.TextColor3 = Color3.fromRGB(255, 255, 255)
     letter.Font = Enum.Font.GothamBlack
-    letter.TextSize = 21
+    letter.TextSize = 18
     letter.TextStrokeTransparency = 1
     letter.Parent = btn
 
@@ -796,6 +1030,7 @@ local cachedMyStyleLower = ""
 local cachedStaminaObj = nil
 local cachedBlockObj = nil
 local cachedStunnedObj = nil
+local cachedHitstunObj = nil
 local cachedRagdollObj = nil
 local cachedDashingObj = nil
 local cachedAttackingObj = nil
@@ -816,11 +1051,21 @@ local STYLE_M2_OFFSET = {
     kimura = -0.04,
     ["long guard"] = -0.04,
     trickster = -0.04,
-    smash = 0.13,
-    ["iron fist"] = 0.14,
+    wolf = -0.04,
+    bullet = -0.04,
+    hitman = 0.04,
+    basic = 0.05,
+    ["switch hit"] = 0.06,
+    hawk = 0.08,
+    ["white ash"] = 0.08,
+    corkscrew = 0.09,
+    turtle = 0.10,
+    charge = 0.10,
+    ippo = 0.10,
     slugger = 0.12,
     hammer = 0.12,
-    turtle = 0.10,
+    smash = 0.13,
+    ["iron fist"] = 0.14,
 }
 
 local function findFirstChildByNames(parent, names)
@@ -894,11 +1139,21 @@ end
 local LOCAL_M1_LOCKOUT_SEC = 0.22
 local LOCAL_M2_LOCKOUT_SEC = 0.70
 
+local function isLocalPlayerStunned()
+    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return true end
+    if cachedHitstunObj and cachedHitstunObj.Parent and cachedHitstunObj.Value == true then return true end
+    return false
+end
+
+local function isLocalPlayerDashing()
+    return (cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true) or false
+end
+
 local function isCharacterBusy()
     if isHoldingM2 or (os.clock() - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then return true end
-    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return true end
+    if isLocalPlayerStunned() then return true end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return true end
-    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return true end
+    if isLocalPlayerDashing() then return true end
     if cachedAttackingObj and cachedAttackingObj.Parent and cachedAttackingObj.Value == true then return true end
     if cachedBlockingObj and cachedBlockingObj.Parent and cachedBlockingObj.Value == true then return true end
     return false
@@ -956,9 +1211,8 @@ local function canPerfectPunchNow()
     if isHoldingM2 or (os.clock() - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then
         return false
     end
-    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return false end
+    if isLocalPlayerStunned() or isLocalPlayerDashing() then return false end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return false end
-    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return false end
     if cachedBlockingObj and cachedBlockingObj.Parent and cachedBlockingObj.Value == true then return false end
     if Config.SmartStaminaGuard then
         local staminaPct = getStaminaPercent()
@@ -1132,12 +1386,42 @@ local function executeSlipDash(targetDirection)
     task.delay(0.05, clearSpoofIfMatch, token)
 end
 
+local function detectOpponentAttackHand(opponentCharacter)
+    if not opponentCharacter then return nil end
+    for _, attrName in ipairs({ "AttackingHand", "PunchHand", "Hand" }) do
+        local v = opponentCharacter:GetAttribute(attrName)
+        if v ~= nil then
+            return tostring(v):lower()
+        end
+    end
+    local oppState = States:FindFirstChild(opponentCharacter.Name)
+    local oppOcc = oppState and oppState:FindFirstChild("Occupied")
+    if oppOcc then
+        local handVal = oppOcc:FindFirstChild("AttackingHand")
+        if handVal and handVal.Value ~= nil then
+            return tostring(handVal.Value):lower()
+        end
+    end
+    local oppHum = opponentCharacter:FindFirstChildOfClass("Humanoid")
+    local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
+    if oppAnim then
+        for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
+            if track.IsPlaying and track.Name then
+                local lname = track.Name:lower()
+                if string.find(lname, "left", 1, true) then return "left" end
+                if string.find(lname, "right", 1, true) then return "right" end
+            end
+        end
+    end
+    return nil
+end
+
 local function performDirectionalDodge(opponentCharacter)
-    local attackingHand = opponentCharacter and opponentCharacter:GetAttribute("AttackingHand")
     local slipDir = "Right"
 
     if Config.DirectionalDodge then
-        if attackingHand and string.find(tostring(attackingHand), "Left") then
+        local handLower = detectOpponentAttackHand(opponentCharacter)
+        if handLower and string.find(handLower, "left", 1, true) then
             slipDir = "Right"
         else
             slipDir = "Left"
@@ -1183,30 +1467,17 @@ local function setPropertyLock(instance, value)
     instance.Value = value
 end
 
--- Edge-Triggered Ability Energy Refill (idle at 100%; recovers cleanly after ability use or hitstun)
-local ABILITY_REFILL_AFTER_USE_SEC   = 0.40
-local ABILITY_REFILL_AFTER_DRAIN_SEC = 0.50
-local ABILITY_REFILL_AFTER_HIT_SEC   = 0.20
-local ABILITY_BOUNCE_WINDOW_SEC      = 0.25
+-- Zero-Edge Ability Energy Refill (idle when > 0; immediately fills 100% once on reaching 0)
+local ABILITY_ZERO_COOLDOWN_SEC = 0.80
 
 local abilityWatchInst = nil
 local abilityChangedConn = nil
 local abilityDestroyConn = nil
-local abilityRefillThread = nil
 local isSelfAbilityWrite = false
 local lastAbilityVal = nil
 local lastAbilityRefillClock = 0
-local abilityBounceCount = 0
-
-local function cancelAbilityRefillTimer()
-    if abilityRefillThread then
-        pcall(task.cancel, abilityRefillThread)
-        abilityRefillThread = nil
-    end
-end
 
 local function cleanupAbilityWatcher()
-    cancelAbilityRefillTimer()
     if abilityChangedConn then
         pcall(function() abilityChangedConn:Disconnect() end)
         abilityChangedConn = nil
@@ -1218,18 +1489,15 @@ local function cleanupAbilityWatcher()
     abilityWatchInst = nil
     isSelfAbilityWrite = false
     lastAbilityVal = nil
-    abilityBounceCount = 0
 end
 
 local function refillAbilityOnce(inst)
-    abilityRefillThread = nil
     if not isRunning or not Config.InfiniteAbility then return end
     if not inst or not inst.Parent or inst ~= abilityWatchInst then return end
 
     local cur = tonumber(inst.Value)
-    if cur and cur >= 100 then
+    if cur and cur > 0 then
         lastAbilityVal = cur
-        abilityBounceCount = 0
         return
     end
 
@@ -1242,25 +1510,14 @@ local function refillAbilityOnce(inst)
     isSelfAbilityWrite = false
 end
 
-local function scheduleAbilityRefill(abilityObj, delaySec, replaceExisting)
-    if not isRunning or not Config.InfiniteAbility then return end
-    if not abilityObj or not abilityObj.Parent or abilityObj ~= abilityWatchInst then return end
-    if abilityRefillThread then
-        if not replaceExisting then return end
-        pcall(task.cancel, abilityRefillThread)
-        abilityRefillThread = nil
-    end
-    abilityRefillThread = task.delay(delaySec, refillAbilityOnce, abilityObj)
-end
-
 local function syncAbilityWatcher(abilityObj)
     if not Config.InfiniteAbility or not abilityObj or not abilityObj.Parent then
         cleanupAbilityWatcher()
         return
     end
     if abilityWatchInst == abilityObj and abilityChangedConn then
-        if (tonumber(abilityObj.Value) or 100) < 100 then
-            scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
+        if (tonumber(abilityObj.Value) or 0) <= 0 and (os.clock() - lastAbilityRefillClock) >= ABILITY_ZERO_COOLDOWN_SEC then
+            refillAbilityOnce(abilityObj)
         end
         return
     end
@@ -1269,7 +1526,7 @@ local function syncAbilityWatcher(abilityObj)
     abilityWatchInst = abilityObj
     lastAbilityVal = tonumber(abilityObj.Value) or 100
 
-    if lastAbilityVal < 100 then
+    if lastAbilityVal <= 0 then
         refillAbilityOnce(abilityObj)
     end
 
@@ -1283,28 +1540,13 @@ local function syncAbilityWatcher(abilityObj)
         local prev = lastAbilityVal or newNum
         lastAbilityVal = newNum
 
-        if newNum >= 100 then
-            abilityBounceCount = 0
-            cancelAbilityRefillTimer()
-            return
-        end
-
-        local now = os.clock()
-        if (now - lastAbilityRefillClock) < ABILITY_BOUNCE_WINDOW_SEC then
-            -- Hitstun or post-cast server sync pushed bar < 100 shortly after refill: back off briefly and recover instead of giving up
-            abilityBounceCount = abilityBounceCount + 1
-            local bounceDelay = (abilityBounceCount >= 3) and 0.65 or 0.30
-            scheduleAbilityRefill(abilityObj, bounceDelay, false)
-            return
-        end
-
-        abilityBounceCount = 0
-        if newNum < prev then
-            local settleDelay = (newNum <= 0) and ABILITY_REFILL_AFTER_USE_SEC or ABILITY_REFILL_AFTER_DRAIN_SEC
-            scheduleAbilityRefill(abilityObj, settleDelay, true)
-        else
-            -- Energy moved up while still < 100 (e.g. passive gain from taking a hit after cast): ensure recovery to 100%
-            scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
+        -- Only trigger when dropping to 0; leave bar untouched whenever > 0 or already filled
+        if newNum <= 0 and prev > 0 then
+            local now = os.clock()
+            if (now - lastAbilityRefillClock) >= ABILITY_ZERO_COOLDOWN_SEC then
+                lastAbilityRefillClock = now
+                task.defer(refillAbilityOnce, abilityObj)
+            end
         end
     end)
 
@@ -1375,21 +1617,32 @@ end))
 applyCameraSettings()
 
 -- =============================================================================
--- CASCADE UI CATEGORIES, TABS & BUILDER HELPERS
+-- CASCADE UI CATEGORIES, TABS, BRANDING & DASHBOARD CARDS
 -- =============================================================================
+local OverviewCategory = Cascade.Components.Section(Window, {
+    Title = "Overview",
+    Disclosure = false,
+})
+
+local DashboardTab = OverviewCategory:Tab({
+    Title = "Dashboard",
+    Icon = Icon("chartLineUptrendXyaxis", "chartBarFill"),
+    Selected = true,
+})
+
 local UBGCategory = Cascade.Components.Section(Window, {
-    Title = "UBG",
+    Title = "Combat",
     Disclosure = false,
 })
 
 local CombatTab = UBGCategory:Tab({
     Title = "Combat",
-    Icon = Icon("boltFill", "flameFill"),
+    Icon = Icon("shieldFill", "boltFill"),
 })
 
 local TimingTab = UBGCategory:Tab({
     Title = "Timing",
-    Icon = Icon("timer", "gauge", "boltFill"),
+    Icon = Icon("timer", "gaugeWithNeedle"),
 })
 
 local VisualsTab = UBGCategory:Tab({
@@ -1399,7 +1652,7 @@ local VisualsTab = UBGCategory:Tab({
 
 local BlatantTab = UBGCategory:Tab({
     Title = "Blatant",
-    Icon = Icon("flameFill", "exclamationmarkTriangleFill"),
+    Icon = Icon("flameFill", "sparkles"),
 })
 
 local ConfigCategory = Cascade.Components.Section(Window, {
@@ -1411,6 +1664,74 @@ local SettingsTab = ConfigCategory:Tab({
     Title = "Settings",
     Icon = Icon("gearshapeFill", "sliderHorizontal3"),
 })
+
+-- Style each sidebar tab with a colored rounded-square badge (purple slots replaced with pure white)
+local function setupSidebarTab(tabObj, tabTitle, badgeBg, iconAsset, iconTint)
+    pcall(function()
+        local st = tabObj and tabObj.Structures
+        if not st then return end
+
+        if st.Page then
+            trackConn(nil, st.Page:GetPropertyChangedSignal("Parent"):Connect(function()
+                if st.Page.Parent ~= nil then
+                    pcall(function()
+                        Window.Title = tabTitle
+                        Window.Subtitle = "Untitled Boxing Game • live session"
+                    end)
+                end
+            end))
+        end
+
+        if st.Body then
+            trackConn(nil, st.Body.MouseButton1Click:Connect(function()
+                pcall(function()
+                    Window.Title = tabTitle
+                    Window.Subtitle = "Untitled Boxing Game • live session"
+                end)
+            end))
+        end
+
+        if st.Leading and st.Symbol then
+            st.Symbol.Visible = false
+            local lay = st.Leading:FindFirstChildOfClass("UIListLayout")
+            if lay then
+                lay.Padding = UDim.new(0, 8)
+                lay.VerticalAlignment = Enum.VerticalAlignment.Center
+            end
+            if st.Title then
+                st.Title.Size = UDim2.new(1, -28, 0, 20)
+            end
+
+            local badge = Instance.new("Frame")
+            badge.Name = "IconBadge"
+            badge.LayoutOrder = 1
+            badge.Size = UDim2.fromOffset(20, 20)
+            badge.BackgroundColor3 = badgeBg
+            badge.BorderSizePixel = 0
+            badge.Parent = st.Leading
+
+            local bc = Instance.new("UICorner")
+            bc.CornerRadius = UDim.new(0, 5)
+            bc.Parent = badge
+
+            local glyph = Instance.new("ImageLabel")
+            glyph.AnchorPoint = Vector2.new(0.5, 0.5)
+            glyph.Position = UDim2.fromScale(0.5, 0.5)
+            glyph.Size = UDim2.fromOffset(12, 12)
+            glyph.BackgroundTransparency = 1
+            glyph.Image = iconAsset or ""
+            glyph.ImageColor3 = iconTint or Color3.fromRGB(255, 255, 255)
+            glyph.Parent = badge
+        end
+    end)
+end
+
+setupSidebarTab(DashboardTab, "Dashboard", Color3.fromHex("#2C9670"), Icon("chartLineUptrendXyaxis", "chartBarFill"), Color3.fromRGB(255, 255, 255))
+setupSidebarTab(CombatTab,    "Combat",    Color3.fromHex("#D94B4B"), Icon("shieldFill", "boltFill"), Color3.fromRGB(255, 255, 255))
+setupSidebarTab(TimingTab,    "Timing",    Color3.fromHex("#D49428"), Icon("timer", "gaugeWithNeedle"), Color3.fromRGB(255, 255, 255))
+setupSidebarTab(VisualsTab,   "Visuals",   Color3.fromHex("#FFFFFF"), Icon("eyeFill", "eye"), Color3.fromRGB(10, 10, 14))
+setupSidebarTab(BlatantTab,   "Blatant",   Color3.fromHex("#2B8E88"), Icon("flameFill", "sparkles"), Color3.fromRGB(255, 255, 255))
+setupSidebarTab(SettingsTab,  "Settings",  Color3.fromHex("#FFFFFF"), Icon("gearshapeFill", "sliderHorizontal3"), Color3.fromRGB(10, 10, 14))
 
 -- Shared UI Control Helpers (avoids duplicated widget boilerplate & keeps sync clean)
 local ControlSyncList = {}
@@ -1486,12 +1807,260 @@ local function addButton(form, title, subtitle, btnLabel, fn)
 end
 
 -- =============================================================================
--- TAB 1: COMBAT (TELEMETRY, ASSISTANCE, RANGES)
+-- TAB 0: DASHBOARD (SESSION CARDS & LIVE COMBAT NUMBERS)
 -- =============================================================================
-local TelemetryForm = CombatTab:PageSection({
-    Title = "Live Match Telemetry",
-    Subtitle = "Real-time opponent tracking, range gate & network diagnostics.",
-}):Form()
+local LblDashDodges, LblDashDodgesSub
+local LblDashPing, LblDashPingSub
+local LblDashFeints, LblDashFeintsSub
+local LblDashDist, LblDashDistSub
+
+local function makeSectionBadgeHeader(parent, layoutOrder, badgeBg, iconAsset, iconTint, titleText, subText)
+    local hdr = Instance.new("Frame")
+    hdr.Name = "DashHeader_" .. titleText:gsub("%s+", "")
+    hdr.LayoutOrder = layoutOrder
+    hdr.Size = UDim2.new(1, 0, 0, 36)
+    hdr.BackgroundTransparency = 1
+    hdr.Parent = parent
+
+    local badge = Instance.new("Frame")
+    badge.Size = UDim2.fromOffset(28, 28)
+    badge.Position = UDim2.fromOffset(2, 4)
+    badge.BackgroundColor3 = badgeBg
+    badge.BorderSizePixel = 0
+    badge.Parent = hdr
+
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(0, 7)
+    bc.Parent = badge
+
+    local glyph = Instance.new("ImageLabel")
+    glyph.AnchorPoint = Vector2.new(0.5, 0.5)
+    glyph.Position = UDim2.fromScale(0.5, 0.5)
+    glyph.Size = UDim2.fromOffset(16, 16)
+    glyph.BackgroundTransparency = 1
+    glyph.Image = iconAsset or ""
+    glyph.ImageColor3 = iconTint or Color3.fromRGB(255, 255, 255)
+    glyph.Parent = badge
+
+    local title = Instance.new("TextLabel")
+    title.Position = UDim2.fromOffset(38, 2)
+    title.Size = UDim2.new(1, -40, 0, 17)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamBold
+    title.TextSize = 14
+    title.TextColor3 = Color3.fromRGB(255, 255, 255)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Text = titleText
+    title.Parent = hdr
+
+    local sub = Instance.new("TextLabel")
+    sub.Position = UDim2.fromOffset(38, 19)
+    sub.Size = UDim2.new(1, -40, 0, 14)
+    sub.BackgroundTransparency = 1
+    sub.Font = Enum.Font.GothamMedium
+    sub.TextSize = 11
+    sub.TextColor3 = Color3.fromRGB(161, 161, 170)
+    sub.TextXAlignment = Enum.TextXAlignment.Left
+    sub.Text = subText
+    sub.Parent = hdr
+end
+
+local function makeMetricRow(parent, layoutOrder)
+    local row = Instance.new("Frame")
+    row.Name = "MetricRow" .. tostring(layoutOrder)
+    row.LayoutOrder = layoutOrder
+    row.Size = UDim2.new(1, 0, 0, 96)
+    row.BackgroundTransparency = 1
+    row.Parent = parent
+
+    local lay = Instance.new("UIListLayout")
+    lay.FillDirection = Enum.FillDirection.Horizontal
+    lay.HorizontalFlex = Enum.UIFlexAlignment.Fill
+    lay.Padding = UDim.new(0, 10)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = row
+    return row
+end
+
+local function makeDashboardCard(parentRow, layoutOrder, badgeBg, iconAsset, iconTint, labelStr, accentColor, hasSparkline)
+    local card = Instance.new("Frame")
+    card.Name = "MetricCard_" .. tostring(layoutOrder)
+    card.LayoutOrder = layoutOrder
+    card.Size = UDim2.new(0.5, -5, 1, 0)
+    card.BackgroundColor3 = Color3.fromRGB(19, 19, 24)
+    card.BackgroundTransparency = 0.18
+    card.BorderSizePixel = 0
+    card.ClipsDescendants = true
+    card.Parent = parentRow
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = card
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1
+    stroke.Color = Color3.fromRGB(255, 255, 255)
+    stroke.Transparency = 0.89
+    stroke.Parent = card
+
+    local tint = Instance.new("Frame")
+    tint.Size = UDim2.fromScale(1, 1)
+    tint.BackgroundColor3 = accentColor
+    tint.BackgroundTransparency = 0
+    tint.BorderSizePixel = 0
+    tint.ZIndex = 0
+    tint.Parent = card
+
+    local tintGrad = Instance.new("UIGradient")
+    tintGrad.Rotation = 38
+    tintGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.90),
+        NumberSequenceKeypoint.new(0.55, 0.96),
+        NumberSequenceKeypoint.new(1, 1.0),
+    })
+    tintGrad.Parent = tint
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 10)
+    pad.PaddingBottom = UDim.new(0, 10)
+    pad.PaddingLeft = UDim.new(0, 12)
+    pad.PaddingRight = UDim.new(0, 12)
+    pad.Parent = card
+
+    local badge = Instance.new("Frame")
+    badge.Size = UDim2.fromOffset(22, 22)
+    badge.Position = UDim2.fromOffset(0, 0)
+    badge.BackgroundColor3 = badgeBg
+    badge.BorderSizePixel = 0
+    badge.Parent = card
+
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(0, 6)
+    bc.Parent = badge
+
+    local glyph = Instance.new("ImageLabel")
+    glyph.AnchorPoint = Vector2.new(0.5, 0.5)
+    glyph.Position = UDim2.fromScale(0.5, 0.5)
+    glyph.Size = UDim2.fromOffset(13, 13)
+    glyph.BackgroundTransparency = 1
+    glyph.Image = iconAsset or ""
+    glyph.ImageColor3 = iconTint or Color3.fromRGB(255, 255, 255)
+    glyph.Parent = badge
+
+    local title = Instance.new("TextLabel")
+    title.Position = UDim2.fromOffset(29, 3)
+    title.Size = UDim2.new(1, -30, 0, 16)
+    title.BackgroundTransparency = 1
+    title.Font = Enum.Font.GothamMedium
+    title.TextSize = 12
+    title.TextColor3 = Color3.fromRGB(161, 161, 170)
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.TextTruncate = Enum.TextTruncate.AtEnd
+    title.Text = labelStr
+    title.Parent = card
+
+    local valueLbl = Instance.new("TextLabel")
+    valueLbl.Position = UDim2.fromOffset(0, 29)
+    valueLbl.Size = UDim2.new(1, 0, 0, 26)
+    valueLbl.BackgroundTransparency = 1
+    valueLbl.Font = Enum.Font.GothamBold
+    valueLbl.TextSize = 22
+    valueLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    valueLbl.TextXAlignment = Enum.TextXAlignment.Left
+    valueLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    valueLbl.Text = "0"
+    valueLbl.Parent = card
+
+    local subLbl = Instance.new("TextLabel")
+    subLbl.AnchorPoint = Vector2.new(0, 1)
+    subLbl.Position = UDim2.fromScale(0, 1)
+    subLbl.Size = UDim2.new(hasSparkline and 0.52 or 1, 0, 0, 14)
+    subLbl.BackgroundTransparency = 1
+    subLbl.Font = Enum.Font.GothamMedium
+    subLbl.TextSize = 11
+    subLbl.TextColor3 = hasSparkline and accentColor or Color3.fromRGB(161, 161, 170)
+    subLbl.TextXAlignment = Enum.TextXAlignment.Left
+    subLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    subLbl.Text = ""
+    subLbl.Parent = card
+
+    if hasSparkline then
+        local spark = Instance.new("Frame")
+        spark.AnchorPoint = Vector2.new(1, 1)
+        spark.Position = UDim2.fromScale(1, 1)
+        spark.Size = UDim2.fromOffset(82, 18)
+        spark.BackgroundTransparency = 1
+        spark.Parent = card
+
+        local fill = Instance.new("Frame")
+        fill.Position = UDim2.fromOffset(0, 2)
+        fill.Size = UDim2.new(1, -3, 1, -2)
+        fill.BackgroundColor3 = accentColor
+        fill.BackgroundTransparency = 0
+        fill.BorderSizePixel = 0
+        fill.Parent = spark
+
+        local fg = Instance.new("UIGradient")
+        fg.Rotation = 90
+        fg.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.84),
+            NumberSequenceKeypoint.new(1, 1.0),
+        })
+        fg.Parent = fill
+
+        local line = Instance.new("Frame")
+        line.Position = UDim2.fromOffset(0, 2)
+        line.Size = UDim2.new(1, -3, 0, 2)
+        line.BackgroundColor3 = accentColor
+        line.BackgroundTransparency = 0.08
+        line.BorderSizePixel = 0
+        line.Parent = spark
+
+        local dot = Instance.new("Frame")
+        dot.AnchorPoint = Vector2.new(1, 0.5)
+        dot.Position = UDim2.new(1, 0, 0, 3)
+        dot.Size = UDim2.fromOffset(6, 6)
+        dot.BackgroundColor3 = accentColor
+        dot.BorderSizePixel = 0
+        dot.Parent = spark
+
+        local dc = Instance.new("UICorner")
+        dc.CornerRadius = UDim.new(1, 0)
+        dc.Parent = dot
+    end
+
+    return valueLbl, subLbl
+end
+
+pcall(function()
+    local dashRoot = DashboardTab.__container
+    makeSectionBadgeHeader(dashRoot, 1, Color3.fromHex("#2C9670"), Icon("chartLineUptrendXyaxis", "chartBarFill"), Color3.fromRGB(255, 255, 255), "This session", "Since the script started")
+
+    local row1 = makeMetricRow(dashRoot, 2)
+    LblDashDodges, LblDashDodgesSub = makeDashboardCard(row1, 1, Color3.fromHex("#2C9670"), Icon("shieldFill", "boltFill"), Color3.fromRGB(255, 255, 255), "Attacks dodged", Color3.fromHex("#34D399"), true)
+    LblDashPing, LblDashPingSub     = makeDashboardCard(row1, 2, Color3.fromHex("#D49428"), Icon("timer", "gaugeWithNeedle"), Color3.fromRGB(255, 255, 255), "Ping & M2 eff", Color3.fromHex("#F59E0B"), false)
+
+    local row2 = makeMetricRow(dashRoot, 3)
+    LblDashFeints, LblDashFeintsSub = makeDashboardCard(row2, 1, Color3.fromHex("#FFFFFF"), Icon("boltFill", "flameFill"), Color3.fromRGB(10, 10, 14), "Feints countered", Color3.fromHex("#FFFFFF"), true)
+    LblDashDist, LblDashDistSub     = makeDashboardCard(row2, 2, Color3.fromHex("#3B82F6"), Icon("eyeFill", "eye"), Color3.fromRGB(255, 255, 255), "Opponent • M2s", Color3.fromHex("#60A5FA"), false)
+
+    if LblDashDodgesSub then LblDashDodgesSub.Text = "+0 this session" end
+    if LblDashPingSub then LblDashPingSub.Text = "M2 0.46s" end
+    if LblDashFeintsSub then LblDashFeintsSub.Text = "M1 counter punishes" end
+    if LblDashDist then LblDashDist.Text = "--" end
+    if LblDashDistSub then LblDashDistSub.Text = "0 M2s • Out of Range" end
+end)
+
+local SessionSection = DashboardTab:PageSection({
+    Title = "Session",
+    Subtitle = "Live numbers & match telemetry.",
+})
+pcall(function()
+    if SessionSection and SessionSection.__container then
+        SessionSection.__container.LayoutOrder = 4
+    end
+end)
+local TelemetryForm = SessionSection:Form()
 
 local function makeTelemetryRow(title)
     local row = TelemetryForm:Row()
@@ -1499,16 +2068,34 @@ local function makeTelemetryRow(title)
     return row:Right():Label({ Text = "N/A" })
 end
 
-local LblOpponent = makeTelemetryRow("Opponent")
+local LblOpponent = makeTelemetryRow("State")
+pcall(function()
+    LblOpponent.RichText = true
+end)
+pcall(function()
+    local cont = TelemetryForm and TelemetryForm.__container
+    if typeof(cont) == "Instance" then
+        for _, inst in ipairs(cont:GetDescendants()) do
+            if inst:IsA("TextLabel") then
+                inst.RichText = true
+            end
+        end
+    end
+end)
 local LblDistance = makeTelemetryRow("Distance & Gate")
 local LblStyles   = makeTelemetryRow("Styles (You / Opp)")
 local LblNetwork  = makeTelemetryRow("Ping & M2 Target")
 local LblState    = makeTelemetryRow("Stamina & Reverse")
 
 local lastTelOpp, lastTelDist, lastTelStyles, lastTelNet, lastTelState = "", "", "", "", ""
+local lastDashD, lastDashDs, lastDashP, lastDashPs, lastDashF, lastDashR, lastDashRs, lastClockStr = "", "", "", "", "", "", "", ""
+
+local function escapeRichText(str)
+    return tostring(str):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
+end
 
 local function setLabelIfChanged(lbl, prev, text)
-    if text ~= prev then
+    if lbl and text ~= prev then
         pcall(function() lbl.Text = text end)
         return text
     end
@@ -1523,64 +2110,80 @@ updateTelemetryUI = function()
         myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
     end
 
-    if not cachedOpponent then
+    local currentDist = nil
+    local oppStyleName = "N/A"
+    if cachedOpponent then
+        if not cachedOppHrp or not cachedOppHrp.Parent then
+            cachedOppHrp = cachedOpponent:FindFirstChild("HumanoidRootPart")
+        end
+        if cachedOppHrp and myHrp then
+            currentDist = getHorizontalDistance(myHrp.Position, cachedOppHrp.Position)
+        end
+        updateRangeCircleColor(currentDist)
+        oppStyleName = syncOpponentStyle()
+    else
         if rangeCircle.Visible and os.clock() >= telegraphUntil then
             rangeCircle.Visible = false
         end
-        if not isMenuOpen then return end
-
-        local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
-        local roundedPing = math.floor(cachedPingMs / 5 + 0.5) * 5
-        local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
-        local pingText = Config.PingAdaptive
-            and string.format("%dms (%+dms)", roundedPing, -pingOffsetMs)
-            or string.format("%dms (Static)", roundedPing)
-        local staminaPct = getStaminaPercent()
-        local staminaText = staminaPct and string.format("%.0f%%", staminaPct) or "N/A"
-        local guardText = (cachedBlockObj and cachedBlockObj.Parent)
-            and string.format(" | Guard %.0f", tonumber(cachedBlockObj.Value) or 0)
-            or ""
-        local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
-
-        lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, "None")
-        lastTelDist   = setLabelIfChanged(LblDistance, lastTelDist, "Out of Range")
-        lastTelStyles = setLabelIfChanged(LblStyles, lastTelStyles, myStyleName .. " / N/A")
-        lastTelNet    = setLabelIfChanged(LblNetwork, lastTelNet, string.format("%s | M2 %.2fs", pingText, getEffectiveDelay(Config.M2Delay, true)))
-        lastTelState  = setLabelIfChanged(LblState, lastTelState, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
-        return
     end
 
-    if not cachedOppHrp or not cachedOppHrp.Parent then
-        cachedOppHrp = cachedOpponent:FindFirstChild("HumanoidRootPart")
-    end
-
-    local currentDist = (cachedOppHrp and myHrp) and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position) or nil
-    updateRangeCircleColor(currentDist)
-    local oppStyleName = syncOpponentStyle()
     if not isMenuOpen then return end
 
-    local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
+    local clockStr = formatSessionClock(os.clock() - sessionStartClock)
+    lastClockStr = setLabelIfChanged(HeaderClockLbl, lastClockStr, clockStr)
+
     local roundedPing = math.floor(cachedPingMs / 5 + 0.5) * 5
     local pingOffsetMs = math.floor(getAdaptiveOffsetSec() * 1000 + 0.5)
     local pingText = Config.PingAdaptive
         and string.format("%dms (%+dms)", roundedPing, -pingOffsetMs)
         or string.format("%dms (Static)", roundedPing)
+    local m2Eff = getEffectiveDelay(Config.M2Delay, true)
+
+    local dodgesVal = tostring(sessionDodges)
+    local dodgesSub = string.format("+%d this session", sessionDodges)
+    local pingMain  = string.format("%dms", roundedPing)
+    local pingSub   = string.format("M2 %.2fs • %s", m2Eff, Config.PingAdaptive and "Adaptive" or "Static")
+    local feintsVal = tostring(sessionFeints)
+
+    lastDashD  = setLabelIfChanged(LblDashDodges, lastDashD, dodgesVal)
+    lastDashDs = setLabelIfChanged(LblDashDodgesSub, lastDashDs, dodgesSub)
+    lastDashP  = setLabelIfChanged(LblDashPing, lastDashP, pingMain)
+    lastDashPs = setLabelIfChanged(LblDashPingSub, lastDashPs, pingSub)
+    lastDashF  = setLabelIfChanged(LblDashFeints, lastDashF, feintsVal)
+
+    local reverseStatus = cachedReverseInputs and "ACTIVE" or "Clear"
     local staminaPct = getStaminaPercent()
     local staminaText = staminaPct and string.format("%.0f%%", staminaPct) or "N/A"
     local guardText = (cachedBlockObj and cachedBlockObj.Parent)
         and string.format(" | Guard %.0f", tonumber(cachedBlockObj.Value) or 0)
         or ""
+    local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
+
+    if not cachedOpponent then
+        lastDashR  = setLabelIfChanged(LblDashDist, lastDashR, "--")
+        lastDashRs = setLabelIfChanged(LblDashDistSub, lastDashRs, string.format("%d M2s • Out of Range", sessionHeavies))
+
+        lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, '<font color="#34D399">●</font> Idle — Waiting')
+        lastTelDist   = setLabelIfChanged(LblDistance, lastTelDist, "Out of Range")
+        lastTelStyles = setLabelIfChanged(LblStyles, lastTelStyles, myStyleName .. " / N/A")
+        lastTelNet    = setLabelIfChanged(LblNetwork, lastTelNet, string.format("%s | M2 %.2fs", pingText, m2Eff))
+        lastTelState  = setLabelIfChanged(LblState, lastTelState, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
+        return
+    end
 
     local roundedDist = currentDist and (math.floor(currentDist * 2 + 0.5) * 0.5) or nil
-    local distText = roundedDist and string.format("%.1f studs (%s)", roundedDist, (currentDist <= Config.AutoDodgeDistance) and "IN" or "OUT") or "Out of Range"
+    local gateFlag = (currentDist and currentDist <= Config.AutoDodgeDistance) and "IN" or "OUT"
+    local distMain = roundedDist and string.format("%.1f st", roundedDist) or "--"
+    local distSub  = string.format("%d M2s • Gate %s", sessionHeavies, gateFlag)
+    local distText = roundedDist and string.format("%.1f studs (%s)", roundedDist, gateFlag) or "Out of Range"
 
-    local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
     local myShort = (StylesModule[myStyleName] and StylesModule[myStyleName].ShortName) or myStyleName
     local oppShort = (StylesModule[oppStyleName] and StylesModule[oppStyleName].ShortName) or oppStyleName
 
-    local m2Eff = getEffectiveDelay(Config.M2Delay, true)
+    lastDashR  = setLabelIfChanged(LblDashDist, lastDashR, distMain)
+    lastDashRs = setLabelIfChanged(LblDashDistSub, lastDashRs, distSub)
 
-    lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, cachedOppName)
+    lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, '<font color="#EF4444">●</font> Fighting — ' .. escapeRichText(cachedOppName))
     lastTelDist   = setLabelIfChanged(LblDistance, lastTelDist, distText)
     lastTelStyles = setLabelIfChanged(LblStyles, lastTelStyles, string.format("%s (%s) / %s (%s)", myStyleName, myShort, oppStyleName, oppShort))
     lastTelNet    = setLabelIfChanged(LblNetwork, lastTelNet, string.format("%s | M2 %.2fs", pingText, m2Eff))
@@ -1593,6 +2196,10 @@ task.spawn(function()
         task.wait(0.75)
     end
 end)
+
+-- =============================================================================
+-- TAB 1: COMBAT (ASSISTANCE & ACTIVATION RANGES)
+-- =============================================================================
 
 local CombatForm = CombatTab:PageSection({
     Title = "Combat Assistance",
@@ -1752,7 +2359,7 @@ addToggle(BlatantForm, "Ghost Ability Counter", "Fires Ghost special push automa
     end
 end)
 
-addToggle(BlatantForm, "Infinite Ability Energy", "Refills AbilityEnergy to 100% once after each ability use (no lock).", "InfiniteAbility", function(v)
+addToggle(BlatantForm, "Infinite Ability Energy", "Immediately refills AbilityEnergy to 100% once when it hits 0.", "InfiniteAbility", function(v)
     local abilityObj = CharacterData and CharacterData:FindFirstChild("AbilityEnergy")
     syncAbilityWatcher(v and abilityObj or nil)
 end)
@@ -1860,7 +2467,7 @@ local function bindPlayerState(stateFolder)
     if not stateFolder then return end
     myState = stateFolder
 
-    for _, key in ipairs({ "ReverseInputs", "LockedOn", "MyStyle", "OccupiedAdded", "CharDataAdded", "StateParts", "AttackingEnd", "StunnedEnd" }) do
+    for _, key in ipairs({ "ReverseInputs", "LockedOn", "MyStyle", "OccupiedAdded", "CharDataAdded", "StateParts", "AttackingEnd" }) do
         if Connections[key] then
             pcall(function() Connections[key]:Disconnect() end)
             Connections[key] = nil
@@ -1884,13 +2491,8 @@ local function bindPlayerState(stateFolder)
             refreshOpponentCache()
         elseif child.Name == "Stunned" then
             cachedStunnedObj = child
-            trackConn("StunnedEnd", child.Changed:Connect(function(isStunned)
-                if not isStunned and Config.InfiniteAbility and abilityWatchInst and abilityWatchInst.Parent then
-                    if (tonumber(abilityWatchInst.Value) or 100) < 100 then
-                        scheduleAbilityRefill(abilityWatchInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
-                    end
-                end
-            end))
+        elseif child.Name == "Hitstun" or child.Name == "Staggered" or child.Name == "Stun" then
+            cachedHitstunObj = child
         elseif child.Name == "Ragdolled" then
             cachedRagdollObj = child
         elseif child.Name == "Dashing" then
@@ -1952,6 +2554,7 @@ local function bindPlayerState(stateFolder)
     CharacterData = stateFolder:FindFirstChild("CharacterData")
 
     cachedStunnedObj = nil
+    cachedHitstunObj = nil
     cachedRagdollObj = nil
     cachedDashingObj = nil
     cachedAttackingObj = nil
@@ -1988,7 +2591,7 @@ trackConn("StateAdded", States.ChildAdded:Connect(function(child)
 end))
 
 trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
-    cancelPendingDodge()
+    if cancelPendingDodge then cancelPendingDodge() end
     stopPerfectPunchChain()
     isHoldingM2 = false
     lastManualM1Clock = 0
@@ -2043,7 +2646,8 @@ local MAX_HELD_HEAVY_SEC = 2.0
 
 local IGNORED_ANIM_TOKENS = {
     "idle", "walk", "run", "jump", "fall", "climb", "swim",
-    "dash", "dodge", "block", "guard", "stun", "hit"
+    "dash", "dodge", "block", "guard", "stun", "hit",
+    "stance", "pose", "equip", "breath"
 }
 
 local function isIgnoredAnimName(lowerName)
@@ -2063,7 +2667,7 @@ local function cleanupHeavyAnimConn()
     end
 end
 
-local function cancelPendingDodge()
+cancelPendingDodge = function()
     dodgeGeneration = dodgeGeneration + 1
     if activeDodgeThread then
         pcall(task.cancel, activeDodgeThread)
@@ -2072,13 +2676,27 @@ local function cancelPendingDodge()
     cleanupHeavyAnimConn()
 end
 
+local M1_LUNGE_GRACE_STUDS = 2.0
+local M2_LUNGE_GRACE_STUDS = 3.0
+
+local function isActionAnimPriority(track)
+    local ok, prio = pcall(function() return track.Priority end)
+    if not ok or not prio then return true end
+    return prio ~= Enum.AnimationPriority.Core
+        and prio ~= Enum.AnimationPriority.Idle
+        and prio ~= Enum.AnimationPriority.Movement
+end
+
 local function hasHoldAttribute(obj)
     if not obj then return false end
-    for _, attrName in ipairs({ "Charging", "HoldingHeavy", "HeavyCharge", "HoldingM2", "Charge" }) do
+    for _, attrName in ipairs({ "HoldingHeavy", "HeavyCharge", "HoldingM2", "HeavyHold" }) do
         local val = obj:GetAttribute(attrName)
         if val == true or (type(val) == "number" and val > 0) then
             return true
         end
+    end
+    if obj:GetAttribute("Charging") == true then
+        return true
     end
     return false
 end
@@ -2087,7 +2705,9 @@ local function hasHoldValueChild(folder)
     if not folder then return false end
     for _, child in ipairs(folder:GetChildren()) do
         local lname = child.Name:lower()
-        if string.find(lname, "charg", 1, true) or string.find(lname, "hold", 1, true) then
+        local isHoldName = string.find(lname, "hold", 1, true)
+            or (string.find(lname, "charg", 1, true) and (lname == "charging" or string.find(lname, "heavy", 1, true) or string.find(lname, "m2", 1, true)))
+        if isHoldName then
             if child:IsA("BoolValue") and child.Value == true then
                 return true
             elseif (child:IsA("NumberValue") or child:IsA("IntValue")) and child.Value > 0 then
@@ -2098,7 +2718,27 @@ local function hasHoldValueChild(folder)
     return false
 end
 
-local function isOpponentHoldingHeavy(attackerChar, oppState, oppOccupied, oppAnimator)
+local function isOpponentHeavyFlagged(attackerChar, oppOccupied)
+    if attackerChar then
+        for _, attrName in ipairs({ "IsHeavy", "Heavy", "HeavyAttack", "HoldingHeavy" }) do
+            local val = attackerChar:GetAttribute(attrName)
+            if val == true then
+                return true
+            end
+        end
+    end
+    if oppOccupied then
+        for _, childName in ipairs({ "Heavy", "IsHeavy", "HeavyAttack", "HoldingHeavy" }) do
+            local child = oppOccupied:FindFirstChild(childName)
+            if child and child:IsA("BoolValue") and child.Value == true then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isOpponentHoldingHeavy(attackerChar, oppState, oppOccupied, oppAnimator, trackTracker)
     if hasHoldAttribute(attackerChar) or hasHoldAttribute(oppState) or hasHoldAttribute(oppOccupied) then
         return true
     end
@@ -2106,37 +2746,99 @@ local function isOpponentHoldingHeavy(attackerChar, oppState, oppOccupied, oppAn
         return true
     end
     if oppAnimator then
+        local sawSlowOrFrozen = false
         for _, track in ipairs(oppAnimator:GetPlayingAnimationTracks()) do
             if track.IsPlaying then
                 local tName = track.Name and track.Name:lower() or ""
-                if string.find(tName, "charg", 1, true) or string.find(tName, "hold", 1, true) then
+                if string.find(tName, "charg", 1, true) or string.find(tName, "hold", 1, true) or string.find(tName, "heavyloop", 1, true) then
                     return true
                 end
-                if not isIgnoredAnimName(tName) and track.Speed <= 0.22 and (track.Speed <= 0.05 or track.TimePosition >= 0.04) then
-                    return true
+                if not isIgnoredAnimName(tName) and isActionAnimPriority(track) then
+                    if track.Speed <= 0.30 and (track.Speed <= 0.08 or track.TimePosition >= 0.04) then
+                        sawSlowOrFrozen = true
+                    elseif trackTracker then
+                        local rec = trackTracker[track]
+                        local pos = track.TimePosition
+                        if rec then
+                            local delta = math.abs(pos - rec.pos)
+                            if delta < 0.004 then
+                                rec.frozenFrames = rec.frozenFrames + 1
+                            else
+                                rec.frozenFrames = 0
+                            end
+                            rec.pos = pos
+                            if rec.frozenFrames >= 3 then
+                                sawSlowOrFrozen = true
+                            end
+                        else
+                            trackTracker[track] = { pos = pos, frozenFrames = 0 }
+                        end
+                    end
                 end
             end
+        end
+        if sawSlowOrFrozen then
+            return true
         end
     end
     return false
 end
 
-local function isOpponentInterrupted(oppOccupied)
+local MAX_HITSTUN_WAIT_SEC = 0.85
+
+local function isOpponentIncapacitated(oppOccupied)
     if not oppOccupied then return false end
     local stunned = oppOccupied:FindFirstChild("Stunned")
     local ragdoll = oppOccupied:FindFirstChild("Ragdolled")
-    local dashing = oppOccupied:FindFirstChild("Dashing")
-    if (stunned and stunned.Value == true) or (ragdoll and ragdoll.Value == true) or (dashing and dashing.Value == true) then
+    if (stunned and stunned.Value == true) or (ragdoll and ragdoll.Value == true) then
         return true
     end
     return false
 end
 
-local function executeScheduledDodge(token, attackerCharacter, allowStunRetry)
+local function isOpponentInterrupted(oppOccupied)
+    if isOpponentIncapacitated(oppOccupied) then return true end
+    local dashing = oppOccupied and oppOccupied:FindFirstChild("Dashing")
+    if dashing and dashing.Value == true then
+        return true
+    end
+    return false
+end
+
+local function executeScheduledDodge(token, attackerCharacter, retriesLeft)
+    if token ~= dodgeGeneration or not isRunning or not Config.AutoDodge then
+        activeDodgeThread = nil
+        return
+    end
+    if cachedOpponent and cachedOpponent ~= attackerCharacter then
+        activeDodgeThread = nil
+        return
+    end
+
+    local oppState = attackerCharacter and States:FindFirstChild(attackerCharacter.Name)
+    local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
+
+    -- Wait on Heartbeat while stunned/ragdolled/dashing so delayed follow-ups during hitstun still fire on recovery
+    local waitStart = os.clock()
+    while isRunning and token == dodgeGeneration do
+        if not attackerCharacter or not attackerCharacter.Parent or isOpponentIncapacitated(oppOccupied) then
+            activeDodgeThread = nil
+            return
+        end
+        local blocked = isLocalPlayerStunned()
+            or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
+            or isLocalPlayerDashing()
+        if not blocked or (os.clock() - waitStart) >= MAX_HITSTUN_WAIT_SEC then
+            break
+        end
+        RunService.Heartbeat:Wait()
+    end
+
     activeDodgeThread = nil
-    if token ~= dodgeGeneration then return end
-    if not isRunning or not Config.AutoDodge then return end
+    if token ~= dodgeGeneration or not isRunning or not Config.AutoDodge then return end
     if cachedOpponent and cachedOpponent ~= attackerCharacter then return end
+    if not attackerCharacter or not attackerCharacter.Parent or isOpponentIncapacitated(oppOccupied) then return end
+
     if not myHrp or not myHrp.Parent then
         myChar = LocalPlayer.Character
         myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -2144,26 +2846,30 @@ local function executeScheduledDodge(token, attackerCharacter, allowStunRetry)
     end
     local oppHrp = (attackerCharacter == cachedOpponent and cachedOppHrp and cachedOppHrp.Parent)
         and cachedOppHrp
-        or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
+        or attackerCharacter:FindFirstChild("HumanoidRootPart")
     if not oppHrp or not oppHrp.Parent then return end
     if Config.EnforceDistance and getHorizontalDistance(myHrp.Position, oppHrp.Position) > Config.AutoDodgeDistance then
         return
     end
     if not canExecuteDodge() then return end
 
-    local isInHitstun = (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
+    if token ~= lastCountedDodgeToken then
+        lastCountedDodgeToken = token
+        sessionDodges = sessionDodges + 1
+    end
     performDirectionalDodge(attackerCharacter)
 
-    -- If hitstun was ending while punched in a combo, fire one recovery retry so dash isn't swallowed
-    if isInHitstun and allowStunRetry then
-        activeDodgeThread = task.delay(0.06, executeScheduledDodge, token, attackerCharacter, false)
+    -- Retry briefly if server stun/dash replication lingered past firing
+    local rem = tonumber(retriesLeft) or 0
+    if (isLocalPlayerStunned() or isLocalPlayerDashing()) and rem > 0 then
+        activeDodgeThread = task.delay(0.05, executeScheduledDodge, token, attackerCharacter, rem - 1)
     end
 end
 
 local function scheduleDodge(delaySec, attackerCharacter)
     cancelPendingDodge()
     local token = dodgeGeneration
-    activeDodgeThread = task.delay(delaySec, executeScheduledDodge, token, attackerCharacter, true)
+    activeDodgeThread = task.delay(delaySec, executeScheduledDodge, token, attackerCharacter, 2)
 end
 
 local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
@@ -2190,6 +2896,9 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
     activeDodgeThread = task.spawn(function()
         local detectedHold = false
         local holdStartClock = 0
+        local sawOppAttacking = false
+        local trackTracker = {}
+
         while isRunning and token == dodgeGeneration do
             local now = os.clock()
             local elapsed = now - startTime
@@ -2203,7 +2912,12 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
                 return
             end
 
-            local holdingNow = isOpponentHoldingHeavy(attackerCharacter, oppState, oppOccupied, oppAnimator)
+            local attackingVal = oppOccupied and oppOccupied:FindFirstChild("Attacking")
+            if attackingVal and attackingVal.Value == true then
+                sawOppAttacking = true
+            end
+
+            local holdingNow = isOpponentHoldingHeavy(attackerCharacter, oppState, oppOccupied, oppAnimator, (elapsed >= 0.14) and trackTracker or nil)
             if holdingNow then
                 if not detectedHold then
                     detectedHold = true
@@ -2217,9 +2931,8 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
                 -- Hold state/pause just released without stun/ragdoll/dash interruption
                 break
             else
-                local attackingVal = oppOccupied and oppOccupied:FindFirstChild("Attacking")
-                if elapsed >= 0.18 and attackingVal and attackingVal.Value == false then
-                    -- Heavy windup aborted early before releasing
+                if sawOppAttacking and elapsed >= 0.18 and attackingVal and attackingVal.Value == false then
+                    -- Confirmed heavy windup aborted early before releasing
                     dodgeGeneration = dodgeGeneration + 1
                     cleanupHeavyAnimConn()
                     activeDodgeThread = nil
@@ -2228,12 +2941,12 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, true)
+                    executeScheduledDodge(token, attackerCharacter, 2)
                     return
                 end
             end
 
-            task.wait(0.02)
+            RunService.Heartbeat:Wait()
         end
 
         cleanupHeavyAnimConn()
@@ -2241,7 +2954,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
 
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
-        activeDodgeThread = task.delay(releaseWait, executeScheduledDodge, token, attackerCharacter, true)
+        activeDodgeThread = task.delay(releaseWait, executeScheduledDodge, token, attackerCharacter, 2)
     end)
 end
 
@@ -2303,8 +3016,11 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
 
     if not attackStr or #attackStr < 20 then return end
 
-    -- Zero-allocation direct byte evaluation
-    local isHeavy    = (string.byte(attackStr, 5) == 49)
+    local oppState = States:FindFirstChild(attackerCharacter.Name)
+    local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
+
+    -- Zero-allocation direct byte evaluation + secondary attribute/state heavy detection
+    local isHeavy    = (string.byte(attackStr, 5) == 49) or isOpponentHeavyFlagged(attackerCharacter, oppOccupied)
     local isUltimate = (string.byte(attackStr, 6) == 49)
     local isFeint    = (string.byte(attackStr, 20) == 49)
 
@@ -2324,12 +3040,16 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
 
         local inFeintRange = (not Config.EnforceDistance) or (currentDistance <= Config.AntiFeintDistance)
         if inFeintRange and canCounterNow() then
+            sessionFeints = sessionFeints + 1
             fireM1Punch()
         end
         return
     end
 
     local isHeavyAttack = isHeavy and not isUltimate
+    if isHeavyAttack then
+        sessionHeavies = sessionHeavies + 1
+    end
 
     -- Auto Counter on Non-Ultimate Heavy Startup: strictly gated by Config.AutoCounter; falls through to AutoDodge if busy
     local inCounterRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoCounterDistance)
@@ -2349,9 +3069,11 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
-    -- Auto Dodge Gate: strictly matched to floor circle radius + Smart Stamina/Ragdoll Guard
-    local inDodgeRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoDodgeDistance)
-    if not Config.AutoDodge or not inDodgeRange or not canExecuteDodge() then
+    -- Auto Dodge Gate: allows lunge-in grace radius at startup (knockback/step-in); exact AutoDodgeDistance & stamina/ragdoll checked at dash time
+    local lungeGrace = isHeavyAttack and M2_LUNGE_GRACE_STUDS or M1_LUNGE_GRACE_STUDS
+    local schedRange = math.min(MAX_FEATURE_RANGE, Config.AutoDodgeDistance + lungeGrace)
+    local inSchedRange = (not Config.EnforceDistance) or (currentDistance <= schedRange)
+    if not Config.AutoDodge or not inSchedRange then
         return
     end
 
@@ -2417,7 +3139,7 @@ ENV.UNLOAD_RZOUBG = function()
             App.__instance:Destroy()
         end
     end)
-    ENV.LOADED_RZOUBG = nilwa
+    ENV.LOADED_RZOUBG = nil
 end
 
-notifyUser("RZO HUB", "Frosted Dark HD ready.")
+notifyUser("rzi9ahub", "Untitled Boxing Game ready.")
