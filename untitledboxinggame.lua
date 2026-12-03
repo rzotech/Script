@@ -100,6 +100,10 @@ local lastManualM2Clock = 0
 local lastSpamClock = 0
 local punchLoopGeneration = 0
 local lastPunchAttempt = 0
+local lastScriptPunchFireClock = 0
+local heldTouchInput = nil
+local tryStartMobileM1Hold = nil
+local syncCurrentAbilityWatcher = nil
 local activeDodgeThread = nil
 local saveDebounceThread = nil
 local sessionStartClock = os.clock()
@@ -1187,7 +1191,9 @@ end
 
 -- Always fires plain light attack (nil args); never sends { IsHeavy = true }
 local function fireM1Punch()
-    lastPunchAttempt = os.clock()
+    local now = os.clock()
+    lastPunchAttempt = now
+    lastScriptPunchFireClock = now
     pcall(function()
         TryPunch:Fire()
     end)
@@ -1206,13 +1212,22 @@ local function canExecuteDodge()
     return true
 end
 
--- Spam M1 Chain (0.0-1.0ms rapid light-punch spam while holding M1; never stalls on server Attacking lag)
+-- Spam M1 Chain (0.0-1.0ms rapid light-punch spam while holding M1 or mobile Touch; never stalls on server Attacking lag)
 local function stopPerfectPunchChain()
     isHoldingM1 = false
+    heldTouchInput = nil
     punchLoopGeneration = punchLoopGeneration + 1
 end
 
 local function canPerfectPunchNow()
+    if heldTouchInput then
+        local st = heldTouchInput.UserInputState
+        if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+            heldTouchInput = nil
+            isHoldingM1 = false
+            return false
+        end
+    end
     if not isRunning or not Config.PerfectPunch or not isHoldingM1 or isMenuOpen then
         return false
     end
