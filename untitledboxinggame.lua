@@ -102,9 +102,6 @@ local sessionStartClock = os.clock()
 local sessionDodges = 0
 local sessionFeints = 0
 local sessionHeavies = 0
-local lastCountedDodgeToken = -1
-local updateTelemetryUI = nil
-local cancelPendingDodge = nil
 
 local Connections = {}
 local PropertyLocks = {}
@@ -175,9 +172,6 @@ end
 
 -- Debounced config save prevents disk I/O stutter during slider drags
 local function scheduleSaveConfig()
-    if updateTelemetryUI and isMenuOpen then
-        task.defer(updateTelemetryUI)
-    end
     if saveDebounceThread then
         pcall(task.cancel, saveDebounceThread)
     end
@@ -542,7 +536,7 @@ local function makeHeaderPill(parent, layoutOrder, iconAsset, iconColor, textStr
     lbl.Parent = pill
 
     if onClick then
-        trackConn(nil, pill.MouseButton1Click:Connect(onClick))
+        pill.MouseButton1Click:Connect(onClick)
     end
     return lbl
 end
@@ -704,6 +698,7 @@ local modalBtn = nil
 local settingMouseState = false
 local savedMouseIconEnabled = UserInputService.MouseIconEnabled
 local savedMouseBehavior = UserInputService.MouseBehavior
+local updateTelemetryUI = nil
 
 do
     local ok, pGui = pcall(function()
@@ -1431,6 +1426,7 @@ local function performDirectionalDodge(opponentCharacter)
         end
     end
 
+    sessionDodges = sessionDodges + 1
     executeSlipDash(slipDir)
 end
 
@@ -1672,23 +1668,23 @@ local function setupSidebarTab(tabObj, tabTitle, badgeBg, iconAsset, iconTint)
         if not st then return end
 
         if st.Page then
-            trackConn(nil, st.Page:GetPropertyChangedSignal("Parent"):Connect(function()
+            st.Page:GetPropertyChangedSignal("Parent"):Connect(function()
                 if st.Page.Parent ~= nil then
                     pcall(function()
                         Window.Title = tabTitle
                         Window.Subtitle = "Untitled Boxing Game • live session"
                     end)
                 end
-            end))
+            end)
         end
 
         if st.Body then
-            trackConn(nil, st.Body.MouseButton1Click:Connect(function()
+            st.Body.MouseButton1Click:Connect(function()
                 pcall(function()
                     Window.Title = tabTitle
                     Window.Subtitle = "Untitled Boxing Game • live session"
                 end)
-            end))
+            end)
         end
 
         if st.Leading and st.Symbol then
@@ -2069,19 +2065,6 @@ local function makeTelemetryRow(title)
 end
 
 local LblOpponent = makeTelemetryRow("State")
-pcall(function()
-    LblOpponent.RichText = true
-end)
-pcall(function()
-    local cont = TelemetryForm and TelemetryForm.__container
-    if typeof(cont) == "Instance" then
-        for _, inst in ipairs(cont:GetDescendants()) do
-            if inst:IsA("TextLabel") then
-                inst.RichText = true
-            end
-        end
-    end
-end)
 local LblDistance = makeTelemetryRow("Distance & Gate")
 local LblStyles   = makeTelemetryRow("Styles (You / Opp)")
 local LblNetwork  = makeTelemetryRow("Ping & M2 Target")
@@ -2591,7 +2574,7 @@ trackConn("StateAdded", States.ChildAdded:Connect(function(child)
 end))
 
 trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
-    if cancelPendingDodge then cancelPendingDodge() end
+    cancelPendingDodge()
     stopPerfectPunchChain()
     isHoldingM2 = false
     lastManualM1Clock = 0
@@ -2667,7 +2650,7 @@ local function cleanupHeavyAnimConn()
     end
 end
 
-cancelPendingDodge = function()
+local function cancelPendingDodge()
     dodgeGeneration = dodgeGeneration + 1
     if activeDodgeThread then
         pcall(task.cancel, activeDodgeThread)
@@ -2853,10 +2836,6 @@ local function executeScheduledDodge(token, attackerCharacter, retriesLeft)
     end
     if not canExecuteDodge() then return end
 
-    if token ~= lastCountedDodgeToken then
-        lastCountedDodgeToken = token
-        sessionDodges = sessionDodges + 1
-    end
     performDirectionalDodge(attackerCharacter)
 
     -- Retry briefly if server stun/dash replication lingered past firing
