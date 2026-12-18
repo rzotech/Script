@@ -150,7 +150,8 @@ local function resolveGameDependencies()
 end
 
 -- Fast non-blocking snapshot so UI renders immediately even in lobby or during loading.
-local function snapshotGameDependencies()
+local GameDependencies = {}
+do
     local remotes = ReplicatedStorage:FindFirstChild("RemoteEvents")
     local mobile = ReplicatedStorage:FindFirstChild("MobileEvents")
     local ps = LocalPlayer:FindFirstChild("PlayerScripts")
@@ -160,7 +161,7 @@ local function snapshotGameDependencies()
     local td = mobile and mobile:FindFirstChild("TryDash")
     local us = mobile and mobile:FindFirstChild("UseSpecial")
     if ps and rta and tp and td and us and states then
-        return {
+        GameDependencies = {
             PlayerScripts = ps,
             Camera = Workspace.CurrentCamera or Workspace:FindFirstChild("Camera"),
             RemoteEvents = remotes, MobileEvents = mobile,
@@ -169,10 +170,7 @@ local function snapshotGameDependencies()
             UseSpecial = us, States = states,
         }
     end
-    return nil
 end
-
-local GameDependencies = snapshotGameDependencies() or {}
 if not Session.active then return false end
 local PlayerScripts = GameDependencies.PlayerScripts
 local CurrentCamera = GameDependencies.Camera or Workspace.CurrentCamera
@@ -191,9 +189,9 @@ local Config = {
     AutoDodgeDistance = 8.5,
     DirectionalDodge = true,
     AntiFeint = true,
-    AntiFeintDistance = 8.0,
+    AntiFeintDistance = 8.5,
     AutoCounter = false,
-    AutoCounterDistance = 6.5,
+    AutoCounterDistance = 8.5,
     PerfectPunch = false,
     PerfectPunchDelayMs = 0.0,
     M1Delay = 0.30,
@@ -245,6 +243,14 @@ local lastPunchAttempt = 0
 local activeDodgeThread = nil
 local dodgeGeneration = 0
 local activeHeavyAnimConn = nil
+local DashState = {
+    lastDashClk = 0,
+    lastHitClk = 0,
+    lastFeintClk = 0,
+    lastDispatchedToken = -1,
+    lastPktSig = "",
+    lastPktClk = 0,
+}
 local saveDebounceThread = nil
 
 local Connections = {}
@@ -348,6 +354,8 @@ local function validateConfig(data)
     end
     if version < 4 then candidate.SmartStaminaGuard = false end
     if version < 6 then candidate.AutoCounter = false end
+    candidate.AntiFeintDistance = candidate.AutoDodgeDistance
+    candidate.AutoCounterDistance = candidate.AutoDodgeDistance
     candidate.ConfigVersion = 6
     return candidate
 end
@@ -703,18 +711,20 @@ local function polishCascadeInstance(inst)
 end
 
 local App, Window
-local okApp, createdApp = pcall(function()
-    return Cascade.New({
-        Name = "RZO HUB",
-        WindowPill = true,
-        Theme = (Cascade.Themes and Cascade.Themes.Dark) or (Cascade.Themes and Cascade.Themes.Light),
-        Accent = FrostedBlackWhiteAccent,
-    })
-end)
-if not okApp or type(createdApp) ~= "table" then
-    error("Cascade.New failed: " .. tostring(createdApp))
+do
+    local okApp, createdApp = pcall(function()
+        return Cascade.New({
+            Name = "RZO HUB",
+            WindowPill = true,
+            Theme = (Cascade.Themes and Cascade.Themes.Dark) or (Cascade.Themes and Cascade.Themes.Light),
+            Accent = FrostedBlackWhiteAccent,
+        })
+    end)
+    if not okApp or type(createdApp) ~= "table" then
+        error("Cascade.New failed: " .. tostring(createdApp))
+    end
+    App = createdApp
 end
-App = createdApp
 Session:Add(function()
     if App then
         if App.Destroy then App:Destroy() elseif App.__instance then App.__instance:Destroy() end
@@ -1297,6 +1307,12 @@ local function fireM1Punch()
 end
 
 local function canExecuteDodge()
+    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then
+        return false
+    end
+    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then
+        return false
+    end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then
         return false
     end
@@ -1527,12 +1543,42 @@ resetMatchVisuals = function()
     if rangeCircle then rangeCircle.Visible = false; rangeCircle.Color3 = COLOR_RANGE_OUT end
 end
 
+local function detectOpponentAttackHand(oppChar)
+    if not oppChar then return nil end
+    if type(oppChar.GetAttribute) == "function" then
+        for _, attrName in ipairs({ "AttackingHand", "PunchHand", "Hand" }) do
+            local v = oppChar:GetAttribute(attrName)
+            if v ~= nil then
+                return tostring(v):lower()
+            end
+        end
+    end
+    local oppState = States and oppChar.Name and States:FindFirstChild(oppChar.Name)
+    local oppOcc = oppState and oppState:FindFirstChild("Occupied")
+    local handVal = oppOcc and oppOcc:FindFirstChild("AttackingHand")
+    if handVal and handVal.Value ~= nil then
+        return tostring(handVal.Value):lower()
+    end
+    local oppHum = type(oppChar.FindFirstChildOfClass) == "function" and oppChar:FindFirstChildOfClass("Humanoid")
+    local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
+    if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
+        for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
+            if track.IsPlaying and track.Name then
+                local lname = track.Name:lower()
+                if string.find(lname, "left", 1, true) then return "left" end
+                if string.find(lname, "right", 1, true) then return "right" end
+            end
+        end
+    end
+    return nil
+end
+
 local function performDirectionalDodge(opponentCharacter)
-    local attackingHand = opponentCharacter and opponentCharacter:GetAttribute("AttackingHand")
     local slipDir = "Right"
 
     if Config.DirectionalDodge then
-        if attackingHand and string.find(tostring(attackingHand), "Left") then
+        local handLower = detectOpponentAttackHand(opponentCharacter)
+        if handLower and string.find(handLower, "left", 1, true) then
             slipDir = "Right"
         else
             slipDir = "Left"
@@ -2053,18 +2099,18 @@ addToggle(CombatForm, "Smart Stamina Guard", "Skips Auto Dodge when stamina drop
 addSlider(CombatForm, "Min Dodge Stamina", "Minimum stamina % required for Auto Dodge.", 0, 50, 1, "%.0f%%", "MinStaminaToDodge")
 
 local RangeForm = CombatTab:PageSection({
-    Title = "Activation Ranges",
-    Subtitle = "Match trigger distances to the 3D floor range ring.",
+    Title = "Activation Range",
+    Subtitle = "Unified radius shared across Auto Dodge, Anti-Feint, Counter M2 & floor ring.",
 }):Form()
 
-addToggle(RangeForm, "Enforce Distance Gate", "Only trigger combat modules inside configured stud ranges.", "EnforceDistance")
-addSlider(RangeForm, "Auto Dodge Range", "Max distance to trigger Auto Dodge & ring radius.", 1.0, 15.0, 0.1, "%.1f", "AutoDodgeDistance", function(v)
+addToggle(RangeForm, "Enforce Distance Gate", "Only trigger combat modules inside configured combat range.", "EnforceDistance")
+addSlider(RangeForm, "Combat Range (Dodge / Feint / Counter)", "Unified stud radius for Auto Dodge, Anti-Feint, Auto Counter M2 & floor ring.", 1.0, 15.0, 0.1, "%.1f", "AutoDodgeDistance", function(v)
+    Config.AntiFeintDistance = v
+    Config.AutoCounterDistance = v
     rangeCircle.Radius = v
     rangeCircle.InnerRadius = math.max(0.1, v - 0.25)
     updateRangeCircleColor()
 end)
-addSlider(RangeForm, "Anti-Feint Range", "Max distance to counter feints with M1.", 1.0, 15.0, 0.1, "%.1f", "AntiFeintDistance")
-addSlider(RangeForm, "Auto Counter Range", "Max distance to throw heavy counter punches.", 1.0, 15.0, 0.1, "%.1f", "AutoCounterDistance")
 end
 
 -- =============================================================================
@@ -2096,25 +2142,23 @@ local PresetsForm = TimingTab:PageSection({
     Subtitle = "One-click profiles for timings and activation ranges.",
 }):Form()
 
-local function applyCombatPreset(label, m1, m2, heavyRel, ult, dodgeDist, feintDist, counterDist)
+local function applyCombatPreset(label, m1, m2, heavyRel, ult, combatDist)
     Config.M1Delay = m1
     Config.M2Delay = m2
     Config.HeavyReleaseDelay = heavyRel
     Config.UltDelay = ult
-    Config.AutoDodgeDistance = dodgeDist
-    Config.AntiFeintDistance = feintDist
-    Config.AutoCounterDistance = counterDist
+    Config.AutoDodgeDistance = combatDist
+    Config.AntiFeintDistance = combatDist
+    Config.AutoCounterDistance = combatDist
     Config.EnforceDistance = true
-    rangeCircle.Radius = dodgeDist
-    rangeCircle.InnerRadius = math.max(0.1, dodgeDist - 0.25)
+    rangeCircle.Radius = combatDist
+    rangeCircle.InnerRadius = math.max(0.1, combatDist - 0.25)
 
     ControlSyncList.M1Delay.Set(m1)
     ControlSyncList.M2Delay.Set(m2)
     ControlSyncList.HeavyReleaseDelay.Set(heavyRel)
     ControlSyncList.UltDelay.Set(ult)
-    ControlSyncList.AutoDodgeDistance.Set(dodgeDist)
-    ControlSyncList.AntiFeintDistance.Set(feintDist)
-    ControlSyncList.AutoCounterDistance.Set(counterDist)
+    ControlSyncList.AutoDodgeDistance.Set(combatDist)
     ControlSyncList.EnforceDistance.Set(true)
 
     updateRangeCircleColor()
@@ -2123,14 +2167,14 @@ local function applyCombatPreset(label, m1, m2, heavyRel, ult, dodgeDist, feintD
     notifyUser("Preset Applied", label .. " active.")
 end
 
-addButton(PresetsForm, "Safe / Legit", "M1 0.34s | M2 0.50s | Hold 0.18s | Ult 0.40s", "Apply", function()
-    applyCombatPreset("Safe / Legit", 0.34, 0.50, 0.18, 0.40, 7.5, 7.0, 6.0)
+addButton(PresetsForm, "Safe / Legit", "M1 0.34s | M2 0.50s | Hold 0.18s | Ult 0.40s | Range 7.5", "Apply", function()
+    applyCombatPreset("Safe / Legit", 0.34, 0.50, 0.18, 0.40, 7.5)
 end)
-addButton(PresetsForm, "Balanced (Default)", "M1 0.30s | M2 0.46s | Hold 0.16s | Ult 0.36s", "Apply", function()
-    applyCombatPreset("Balanced", 0.30, 0.46, 0.16, 0.36, 8.5, 8.0, 6.5)
+addButton(PresetsForm, "Balanced (Default)", "M1 0.30s | M2 0.46s | Hold 0.16s | Ult 0.36s | Range 8.5", "Apply", function()
+    applyCombatPreset("Balanced", 0.30, 0.46, 0.16, 0.36, 8.5)
 end)
-addButton(PresetsForm, "Aggressive / Fast", "M1 0.24s | M2 0.40s | Hold 0.13s | Ult 0.30s", "Apply", function()
-    applyCombatPreset("Aggressive", 0.24, 0.40, 0.13, 0.30, 9.5, 9.0, 7.5)
+addButton(PresetsForm, "Aggressive / Fast", "M1 0.24s | M2 0.40s | Hold 0.13s | Ult 0.30s | Range 9.5", "Apply", function()
+    applyCombatPreset("Aggressive", 0.24, 0.40, 0.13, 0.30, 9.5)
 end)
 end
 
@@ -2345,6 +2389,10 @@ local function clearPlayerStateBindings()
     stopPerfectPunchChain()
     isHoldingM2 = false
     lastManualM1Clock, lastManualM2Clock, lastSpamClock, lastPunchAttempt = 0, 0, 0, 0
+    if DashState then
+        DashState.lastDashClk, DashState.lastHitClk, DashState.lastFeintClk = 0, 0, 0
+        DashState.lastDispatchedToken, DashState.lastPktSig, DashState.lastPktClk = -1, "", 0
+    end
     activeSpoofVector = nil
     refreshOpponentCache()
 end
@@ -2405,10 +2453,21 @@ local function bindPlayerState(stateFolder)
                 cachedBlockingObj = folder:FindFirstChild("Blocking")
                 if cachedStunnedObj then
                     values:Connect(cachedStunnedObj.Changed, function(stunned)
-                        if not stunned and Config.InfiniteAbility and abilityWatchInst and abilityWatchInst.Parent then
+                        if stunned == true then
+                            if DashState then DashState.lastHitClk = os.clock() end
+                            cancelPendingDodge()
+                        elseif Config.InfiniteAbility and abilityWatchInst and abilityWatchInst.Parent then
                             if (tonumber(abilityWatchInst.Value) or 100) < 100 then
                                 scheduleAbilityRefill(abilityWatchInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
                             end
+                        end
+                    end)
+                end
+                if cachedRagdollObj then
+                    values:Connect(cachedRagdollObj.Changed, function(ragdolled)
+                        if ragdolled == true then
+                            if DashState then DashState.lastHitClk = os.clock() end
+                            cancelPendingDodge()
                         end
                     end)
                 end
@@ -2500,6 +2559,10 @@ trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
     lastManualM1Clock = 0
     lastManualM2Clock = 0
     lastSpamClock = 0
+    if DashState then
+        DashState.lastDashClk, DashState.lastHitClk, DashState.lastFeintClk = 0, 0, 0
+        DashState.lastDispatchedToken, DashState.lastPktSig, DashState.lastPktClk = -1, "", 0
+    end
     myChar = char
     local root = char:WaitForChild("HumanoidRootPart", 5)
     if not isRunning or LocalPlayer.Character ~= char then return end
@@ -2623,11 +2686,50 @@ local function isOpponentInterrupted(oppOccupied)
     return false
 end
 
-local function executeScheduledDodge(token, attackerCharacter, allowStunRetry)
+local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist)
     activeDodgeThread = nil
     if token ~= dodgeGeneration then return end
+    if DashState and token == DashState.lastDispatchedToken then return end
     if not isRunning or not Config.AutoDodge then return end
     if not cachedOpponent or cachedOpponent ~= attackerCharacter or not cachedOpponent.Parent then return end
+    if DashState and type(scheduledAt) == "number" and (scheduledAt <= DashState.lastFeintClk or scheduledAt < DashState.lastHitClk) then
+        return
+    end
+    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return end
+    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return end
+    if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return end
+    if DashState and (os.clock() - DashState.lastDashClk) < 0.24 then return end
+
+    if States and attackerCharacter.Name then
+        local oppState = States:FindFirstChild(attackerCharacter.Name)
+        local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
+        if oppOccupied then
+            if isOpponentInterrupted and isOpponentInterrupted(oppOccupied) then
+                return
+            end
+            local attackingVal = oppOccupied:FindFirstChild("Attacking")
+            if attackingVal and attackingVal.Value == false then
+                local hasSwingAnim = false
+                local oppHum = type(attackerCharacter.FindFirstChildOfClass) == "function" and attackerCharacter:FindFirstChildOfClass("Humanoid")
+                local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
+                if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
+                    for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
+                        if track.IsPlaying then
+                            local tName = track.Name and track.Name:lower() or ""
+                            if not (isIgnoredAnimName and isIgnoredAnimName(tName)) then
+                                hasSwingAnim = true
+                                break
+                            end
+                        end
+                    end
+                end
+                if not hasSwingAnim then
+                    return
+                end
+            end
+        end
+    end
+
     if not myHrp or not myHrp.Parent then
         myChar = LocalPlayer.Character
         myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -2637,30 +2739,45 @@ local function executeScheduledDodge(token, attackerCharacter, allowStunRetry)
         and cachedOppHrp
         or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
     if not oppHrp or not oppHrp.Parent then return end
-    if Config.EnforceDistance and getHorizontalDistance(myHrp.Position, oppHrp.Position) > Config.AutoDodgeDistance then
+
+    local nowDist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+    if type(startDist) == "number" and oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
+        local vel = oppHrp.AssemblyLinearVelocity
+        local toMeX = myHrp.Position.X - oppHrp.Position.X
+        local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
+        local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
+        if mag >= 0.05 then
+            local approachSpeed = (vel.X * toMeX + vel.Z * toMeZ) / mag
+            if approachSpeed < -2.8 and (nowDist - startDist) > 0.45 then
+                return
+            end
+        end
+    end
+
+    if Config.EnforceDistance and nowDist > Config.AutoDodgeDistance then
         return
     end
     if not canExecuteDodge() then return end
 
-    local isInHitstun = (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
-    performDirectionalDodge(attackerCharacter)
-
-    -- If hitstun was ending while punched in a combo, fire one recovery retry so dash isn't swallowed
-    if isInHitstun and allowStunRetry then
-        activeDodgeThread = Session:Delay(0.06, executeScheduledDodge, token, attackerCharacter, false)
+    dodgeGeneration = dodgeGeneration + 1
+    if DashState then
+        DashState.lastDispatchedToken = token
+        DashState.lastDashClk = os.clock()
     end
+    performDirectionalDodge(attackerCharacter)
 end
 
-local function scheduleDodge(delaySec, attackerCharacter)
+local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist)
     cancelPendingDodge()
     local token = dodgeGeneration
-    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge, token, attackerCharacter, true)
+    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge, token, attackerCharacter, scheduledAt or os.clock(), startDist)
 end
 
-local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
+local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist)
     cancelPendingDodge()
     local token = dodgeGeneration
     local startTime = os.clock()
+    local watchScheduledAt = scheduledAt or startTime
 
     local oppState = States and States:FindFirstChild(attackerCharacter.Name)
     local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
@@ -2685,9 +2802,16 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
             local now = os.clock()
             local elapsed = now - startTime
             if elapsed >= MAX_HELD_HEAVY_SEC then
-                break
+                dodgeGeneration = dodgeGeneration + 1
+                cleanupHeavyAnimConn()
+                activeDodgeThread = nil
+                return
             end
-            if not attackerCharacter.Parent or isOpponentInterrupted(oppOccupied) then
+            if (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
+                or (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
+                or not attackerCharacter.Parent
+                or isOpponentInterrupted(oppOccupied)
+            then
                 dodgeGeneration = dodgeGeneration + 1
                 cleanupHeavyAnimConn()
                 activeDodgeThread = nil
@@ -2719,7 +2843,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, true)
+                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist)
                     return
                 end
             end
@@ -2732,7 +2856,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter)
 
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
-        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge, token, attackerCharacter, true)
+        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge, token, attackerCharacter, watchScheduledAt, startDist)
     end)
 end
 
@@ -2800,22 +2924,35 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     local isUltimate = (string.byte(attackStr, 6) == 49)
     local isFeint    = (string.byte(attackStr, 20) == 49)
 
+    local pktNow = os.clock()
+    if DashState and not isFeint then
+        local pktSig = tostring(attackerCharacter) .. ":" .. (isHeavy and "1" or "0") .. (isUltimate and "1" or "0")
+        if pktSig == DashState.lastPktSig and (pktNow - DashState.lastPktClk) < 0.06 then
+            return
+        end
+        DashState.lastPktSig = pktSig
+        DashState.lastPktClk = pktNow
+    end
+
     -- Ghost Style Instant Counter Pulse (only when Ghost is equipped and attack is not a feint)
     if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" and not isFeint and UseSpecial then
         UseSpecial:Fire({ PushDirection = "Down" })
         UseSpecial:Fire({ PushDirection = "Up" })
     end
 
-    -- Feint Handling: cancels any queued dash/dodge and counters feints cleanly with M1 (never dashes)
+    -- Unified combat radius shared across Anti-Feint, Auto Counter M2, and Auto Dodge
+    local combatRange = Config.AutoDodgeDistance
+    local inCombatRange = (not Config.EnforceDistance) or (currentDistance <= combatRange)
+
+    -- Priority 1: Feint (always cancels any queued dash/dodge before checking AntiFeint counter)
     if isFeint then
+        if DashState then DashState.lastFeintClk = pktNow end
+        cancelPendingDodge()
         flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
         if not Config.AntiFeint then
             return
         end
-        cancelPendingDodge()
-
-        local inFeintRange = (not Config.EnforceDistance) or (currentDistance <= Config.AntiFeintDistance)
-        if inFeintRange and canCounterNow() then
+        if inCombatRange and canCounterNow() then
             fireM1Punch()
         end
         return
@@ -2823,9 +2960,8 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
 
     local isHeavyAttack = isHeavy and not isUltimate
 
-    -- Auto Counter on Non-Ultimate Heavy Startup: strictly gated by Config.AutoCounter; falls through to AutoDodge if busy
-    local inCounterRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoCounterDistance)
-    if isHeavyAttack and Config.AutoCounter and inCounterRange and canCounterNow() then
+    -- Priority 2: Counter M2 on Non-Ultimate Heavy Startup (falls through to Auto Dodge only if busy)
+    if isHeavyAttack and Config.AutoCounter and inCombatRange and canCounterNow() then
         cancelPendingDodge()
         fireM1Punch()
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.42)
@@ -2841,9 +2977,8 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
-    -- Auto Dodge Gate: strictly matched to floor circle radius + Smart Stamina/Ragdoll Guard
-    local inDodgeRange = (not Config.EnforceDistance) or (currentDistance <= Config.AutoDodgeDistance)
-    if not Config.AutoDodge or not inDodgeRange or not canExecuteDodge() then
+    -- Priority 3: Auto Dodge Gate (matched to unified floor circle radius + Stamina/Stun/Dash Guard)
+    if not Config.AutoDodge or not inCombatRange or not canExecuteDodge() then
         return
     end
 
@@ -2851,9 +2986,9 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     local effDelay = getEffectiveDelay(baseDelay, isHeavyAttack)
 
     if isHeavyAttack and Config.DetectHeldHeavy then
-        scheduleHeldHeavyWatch(effDelay, attackerCharacter)
+        scheduleHeldHeavyWatch(effDelay, attackerCharacter, pktNow, currentDistance)
     else
-        scheduleDodge(effDelay, attackerCharacter)
+        scheduleDodge(effDelay, attackerCharacter, pktNow, currentDistance)
     end
 end))
 end
@@ -2897,10 +3032,15 @@ end
 -- Window close delegates to the same idempotent teardown.
 pcall(function()
     local root = Window.__instance
+    local function onDestroy()
+        if isRunning and ENV.RZOUBG_SESSION == Session and ENV.UNLOAD_RZOUBG then ENV.UNLOAD_RZOUBG() end
+    end
     if root then
-        trackConn("WindowDestroying", root.Destroying:Connect(function()
-            if isRunning and ENV.RZOUBG_SESSION == Session and ENV.UNLOAD_RZOUBG then ENV.UNLOAD_RZOUBG() end
-        end))
+        trackConn("WindowDestroying", root.Destroying:Connect(onDestroy))
+    end
+    local body = Window.Structures and Window.Structures.Body
+    if body and body ~= root and body.Destroying then
+        trackConn("WindowBodyDestroying", body.Destroying:Connect(onDestroy))
     end
 end)
 
