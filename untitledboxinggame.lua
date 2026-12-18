@@ -207,6 +207,7 @@ local Config = {
     NoReverseInputs = false,
     InfiniteAbility = false,
     GhostAbilityCounter = false,
+    UltSafeLogic = true,
     -- Visuals & UI
     ShowRangeCircle = true,
     AttackTelegraph = true,
@@ -247,10 +248,66 @@ local DashState = {
     lastDashClk = 0,
     lastHitClk = 0,
     lastFeintClk = 0,
+    lastFeintCounterClk = 0,
+    lastFeintChar = nil,
     lastDispatchedToken = -1,
     lastPktSig = "",
     lastPktClk = 0,
+    -- Cross-type feint & active attack tracking (M2->M1 / M1->M2)
+    attackSeq = 0,
+    lastAtkClk = 0,
+    lastAtkHeavy = nil,
+    lastAtkChar = nil,
+    lastAtkLanded = false,
+    -- Local hitstun / health drop tracking
+    hitstunObj = nil,
+    healthConn = nil,
+    lastHealth = nil,
+    -- Ultimate safe state (Enemy White Ash passive counter-ult & Self-Ult protection)
+    oppPassiveUltChar = nil,
+    oppPassiveUltUntil = 0,
+    localUltActive = false,
+    localUltUntil = 0,
+    -- Live session telemetry counters
+    statDodges = 0,
+    statCounters = 0,
+    statFeints = 0,
+    -- Multi-device combo-synced M1 chain state
+    m1HoldArmThread = nil,
+    m1HoldArmGen = 0,
+    m1MouseHeld = false,
+    m1HeldTouch = nil,
+    m1HeldGamepad = nil,
+    m1HeavyTouch = nil,
+    m1LastScriptPunchClk = 0,
+    m1ActiveTouches = {},
+    m1ActiveGamepads = {},
+    m1HookedButtons = setmetatable({}, { __mode = "k" }),
+    -- Timing constants stored here to keep initialize() register count well below 200
+    POST_HIT_NO_DASH_SEC = 0.18,
+    POST_FEINT_LOCKOUT_SEC = 0.22,
+    FEINT_COUNTER_GAP_SEC = 0.25,
+    FEINT_M2_TO_M1_SEC = 0.55,
+    FEINT_M1_TO_M2_SEC = 0.34,
+    DASH_COOLDOWN_SEC = 0.24,
+    MAX_HELD_HEAVY_SEC = 2.0,
+    ENEMY_PASSIVE_ULT_SEC = 7.5,
+    LOCAL_ULT_MAX_SEC = 8.0,
+    HOLD_TO_SPAM_SEC = 0.13,
+    CHAIN_IDLE_MIN_SEC = 0.042,
+    CHAIN_SWING_BUF_SEC = 0.075,
+    CHAIN_ANIM_READY_RATIO = 0.72,
+    LOCAL_M1_LOCKOUT_SEC = 0.22,
+    LOCAL_M2_LOCKOUT_SEC = 0.70,
+    MIN_EFFECTIVE_DELAY = 0.04,
+    MIN_M2_EFFECTIVE_DELAY = 0.20,
 }
+Session:Add(function()
+    if DashState.healthConn then
+        pcall(function() DashState.healthConn:Disconnect() end)
+        DashState.healthConn = nil
+    end
+end)
 local saveDebounceThread = nil
 
 local Connections = {}
@@ -936,7 +993,7 @@ end))
 
 -- Lightweight 0.15s watcher catches native titlebar minimize/close clicks with negligible CPU
 Session:Spawn(function()
-    while isRunning and ENV.LOADED_RZOUBG do
+    while isRunning and Session.active do
         syncMenuOpenFromWindow()
         task.wait(0.15)
     end
@@ -1059,7 +1116,19 @@ do
             local d = input.Position - dragStart
             if d.Magnitude > 7 then moved = true end
             if moved then
-                btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                local nx = startPos.X.Offset + d.X
+                local ny = startPos.Y.Offset + d.Y
+                local cam = Workspace.CurrentCamera
+                if cam and cam.ViewportSize then
+                    local vp = cam.ViewportSize
+                    local absX = startPos.X.Scale * vp.X + nx
+                    local absY = startPos.Y.Scale * vp.Y + ny
+                    absX = math.clamp(absX, 6, math.max(6, vp.X - 54))
+                    absY = math.clamp(absY, 6, math.max(6, vp.Y - 54))
+                    btn.Position = UDim2.fromOffset(math.floor(absX + 0.5), math.floor(absY + 0.5))
+                else
+                    btn.Position = UDim2.new(startPos.X.Scale, nx, startPos.Y.Scale, ny)
+                end
             end
         end
     end))
@@ -1169,25 +1238,36 @@ local cachedBlockingObj = nil
 local resetMatchVisuals = nil
 
 local BASELINE_PING_MS = 60
-local MIN_EFFECTIVE_DELAY = 0.04
-local MIN_M2_EFFECTIVE_DELAY = 0.22
 local cachedPingMs = nil
 
 local STYLE_M2_OFFSET = {
+    -- Fast M2 windup styles
     ghost = -0.05,
     chronos = -0.05,
     ["hands low"] = -0.05,
     counter = -0.05,
+    bullet = -0.05,
+    surgeon = -0.04,
     shotgun = -0.04,
     freedom = -0.04,
     kimura = -0.04,
     ["long guard"] = -0.04,
     trickster = -0.04,
-    smash = 0.13,
-    ["iron fist"] = 0.14,
+    wolf = -0.03,
+    hitman = -0.03,
+    hawk = -0.03,
+    ["white ash"] = -0.03,
+    whiteash = -0.03,
+    -- Slow / heavy M2 windup styles
+    ippo = 0.06,
+    charge = 0.07,
+    joe = 0.08,
+    deimos = 0.09,
+    turtle = 0.10,
     slugger = 0.12,
     hammer = 0.12,
-    turtle = 0.10,
+    smash = 0.13,
+    ["iron fist"] = 0.14,
 }
 
 local function findFirstChildByNames(parent, names)
@@ -1247,9 +1327,9 @@ local function getEffectiveDelay(baseDelay, isHeavyAttack)
     local adjusted = baseDelay - getAdaptiveOffsetSec()
     if isHeavyAttack then
         adjusted = adjusted + getM2StyleOffsetSec()
-        return math.max(MIN_M2_EFFECTIVE_DELAY, adjusted)
+        return math.max((DashState and DashState.MIN_M2_EFFECTIVE_DELAY) or 0.20, adjusted)
     end
-    return math.max(MIN_EFFECTIVE_DELAY, adjusted)
+    return math.max((DashState and DashState.MIN_EFFECTIVE_DELAY) or 0.04, adjusted)
 end
 
 local function getStaminaPercent()
@@ -1269,12 +1349,11 @@ local function getStaminaPercent()
     return raw
 end
 
-local LOCAL_M1_LOCKOUT_SEC = 0.22
-local LOCAL_M2_LOCKOUT_SEC = 0.70
-
 local function isCharacterBusy()
-    if isHoldingM2 or (os.clock() - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then return true end
+    local m2Lock = (DashState and DashState.LOCAL_M2_LOCKOUT_SEC) or 0.70
+    if isHoldingM2 or (os.clock() - lastManualM2Clock) < m2Lock then return true end
     if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return true end
+    if DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true then return true end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return true end
     if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return true end
     if cachedAttackingObj and cachedAttackingObj.Parent and cachedAttackingObj.Value == true then return true end
@@ -1284,8 +1363,10 @@ end
 
 local function canCounterNow()
     if not isRunning or isCharacterBusy() then return false end
+    if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then return false end
     local now = os.clock()
-    if (now - lastManualM1Clock) < LOCAL_M1_LOCKOUT_SEC or (now - lastPunchAttempt) < LOCAL_M1_LOCKOUT_SEC then
+    local m1Lock = (DashState and DashState.LOCAL_M1_LOCKOUT_SEC) or 0.22
+    if (now - lastManualM1Clock) < m1Lock or (now - lastPunchAttempt) < m1Lock then
         return false
     end
     if Config.SmartStaminaGuard then
@@ -1300,14 +1381,22 @@ end
 -- Always fires plain light attack (nil args); never sends { IsHeavy = true }
 local function fireM1Punch()
     if not TryPunch then return end
-    lastPunchAttempt = os.clock()
+    local now = os.clock()
+    lastPunchAttempt = now
+    if DashState then DashState.m1LastScriptPunchClk = now end
     pcall(function()
         TryPunch:Fire()
     end)
 end
 
 local function canExecuteDodge()
+    if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then
+        return false
+    end
     if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then
+        return false
+    end
+    if DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true then
         return false
     end
     if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then
@@ -1325,23 +1414,87 @@ local function canExecuteDodge()
     return true
 end
 
--- Spam M1 Chain (0.0-1.0ms rapid light-punch spam while holding M1; never stalls on server Attacking lag)
+-- Combo-Synced Multi-Device M1 Chain (PC Mouse, Android/Mobile Light Button, Gamepad)
+function DashState.cancelM1HoldArm()
+    DashState.m1HoldArmGen = DashState.m1HoldArmGen + 1
+    if DashState.m1HoldArmThread then
+        Session:Cancel(DashState.m1HoldArmThread)
+        DashState.m1HoldArmThread = nil
+    end
+end
+
 local function stopPerfectPunchChain()
     isHoldingM1 = false
     punchLoopGeneration = punchLoopGeneration + 1
+    if DashState then
+        DashState.m1MouseHeld = false
+        DashState.m1HeldTouch = nil
+        DashState.m1HeldGamepad = nil
+        if DashState.cancelM1HoldArm then DashState.cancelM1HoldArm() end
+    end
+end
+
+function DashState.isM1HoldDead()
+    if DashState.m1MouseHeld then
+        local okDown, down = pcall(function()
+            return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        end)
+        if okDown and not down then
+            return true
+        end
+    end
+    if DashState.m1HeldTouch then
+        local st = DashState.m1HeldTouch.UserInputState
+        if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+            return true
+        end
+    end
+    if DashState.m1HeldGamepad then
+        local st = DashState.m1HeldGamepad.UserInputState
+        if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+            return true
+        end
+    end
+    return false
+end
+
+function DashState.isSwingNearComboReady()
+    if not myChar or type(myChar.FindFirstChildOfClass) ~= "function" then return false end
+    local hum = myChar:FindFirstChildOfClass("Humanoid")
+    local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+    if not anim or type(anim.GetPlayingAnimationTracks) ~= "function" then return false end
+    for _, track in ipairs(anim:GetPlayingAnimationTracks()) do
+        if DashState.isActionTrack and DashState.isActionTrack(track) then
+            local len = tonumber(track.Length) or 0
+            local pos = tonumber(track.TimePosition) or 0
+            if len > 0.08 and (pos / len) >= DashState.CHAIN_ANIM_READY_RATIO then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function canPerfectPunchNow()
+    if DashState and DashState.isM1HoldDead and DashState.isM1HoldDead() then
+        stopPerfectPunchChain()
+        return false
+    end
     if not isRunning or not Config.PerfectPunch or not isHoldingM1 or isMenuOpen then
+        return false
+    end
+    if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then
         return false
     end
     if activeDodgeThread ~= nil then
         return false
     end
-    if isHoldingM2 or (os.clock() - lastManualM2Clock) < LOCAL_M2_LOCKOUT_SEC then
+    local m2Lock = (DashState and DashState.LOCAL_M2_LOCKOUT_SEC) or 0.70
+    if isHoldingM2 or (os.clock() - lastManualM2Clock) < m2Lock then
         return false
     end
     if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return false end
+    if DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true then return false end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return false end
     if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return false end
     if cachedBlockingObj and cachedBlockingObj.Parent and cachedBlockingObj.Value == true then return false end
@@ -1354,11 +1507,29 @@ local function canPerfectPunchNow()
     return true
 end
 
-local function tryChainPunch()
+local function tryChainPunch(isRecoveryEdge)
     if not canPerfectPunchNow() then return end
-    local chainDelaySec = math.clamp(Config.PerfectPunchDelayMs, 0, 1.0) / 1000
+    local userDelaySec = math.clamp(Config.PerfectPunchDelayMs, 0, 1.0) / 1000
     local now = os.clock()
-    if chainDelaySec > 0 and (now - lastSpamClock) < chainDelaySec then
+    if isRecoveryEdge == true then
+        if userDelaySec > 0 and (now - lastSpamClock) < userDelaySec then return end
+        lastSpamClock = now
+        fireM1Punch()
+        return
+    end
+
+    local attackingNow = cachedAttackingObj and cachedAttackingObj.Parent and cachedAttackingObj.Value == true
+    local idleMin = (DashState and DashState.CHAIN_IDLE_MIN_SEC) or 0.042
+    local swingBuf = (DashState and DashState.CHAIN_SWING_BUF_SEC) or 0.075
+    local minInterval
+    if not attackingNow then
+        minInterval = math.max(idleMin, userDelaySec)
+    elseif DashState and DashState.isSwingNearComboReady and DashState.isSwingNearComboReady() then
+        minInterval = math.max(idleMin, userDelaySec)
+    else
+        minInterval = math.max(swingBuf, userDelaySec + 0.05)
+    end
+    if (now - lastSpamClock) < minInterval then
         return
     end
     lastSpamClock = now
@@ -1379,7 +1550,7 @@ local function startPerfectPunchLoop()
             if gen ~= punchLoopGeneration or not isHoldingM1 or not Config.PerfectPunch then
                 break
             end
-            tryChainPunch()
+            tryChainPunch(false)
         end
     end)
 end
@@ -1460,12 +1631,48 @@ local function getHorizontalDistance(posA, posB)
     return math.sqrt(dx * dx + dz * dz)
 end
 
+-- Dynamic R6 / R15 & Ground-Raycast Y offset so floor ring sits flush on arena floor
+function DashState.syncFloorRingOffset()
+    if not rangeCircle or not myHrp or not myHrp.Parent then return end
+    pcall(function()
+        local yOff = -2.8
+        local hum = myChar and type(myChar.FindFirstChildOfClass) == "function" and myChar:FindFirstChildOfClass("Humanoid")
+        if hum and type(hum.HipHeight) == "number" then
+            local hrpHalf = (myHrp.Size and type(myHrp.Size.Y) == "number") and (myHrp.Size.Y * 0.5) or 1.0
+            local rigFloor = -(hum.HipHeight + hrpHalf)
+            if hum.RigType == Enum.HumanoidRigType.R6 and hum.HipHeight == 0 then
+                rigFloor = -2.95
+            end
+            yOff = math.clamp(rigFloor + 0.05, -6.0, -1.2)
+        end
+        if type(Workspace.Raycast) == "function" and RaycastParams and myHrp.Position then
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local excluded = {}
+            if myChar then table.insert(excluded, myChar) end
+            if cachedOpponent then table.insert(excluded, cachedOpponent) end
+            params.FilterDescendantsInstances = excluded
+            local hit = Workspace:Raycast(myHrp.Position, Vector3.new(0, -9, 0), params)
+            if hit and hit.Position then
+                local rayOff = (hit.Position.Y - myHrp.Position.Y) + 0.05
+                if rayOff >= -7.5 and rayOff <= -0.8 then
+                    yOff = rayOff
+                end
+            end
+        end
+        rangeCircle.CFrame = CFrame.new(0, yOff, 0) * CFrame.Angles(math.rad(90), 0, 0)
+    end)
+end
+
 local function updateRangeCircleColor(currentDist)
     if not Config.ShowRangeCircle or not myHrp or not cachedOpponent then
         if rangeCircle.Visible then
             rangeCircle.Visible = false
         end
         return
+    end
+    if DashState and DashState.syncFloorRingOffset then
+        DashState.syncFloorRingOffset()
     end
     if not rangeCircle.Visible then
         rangeCircle.Visible = true
@@ -1543,13 +1750,13 @@ resetMatchVisuals = function()
     if rangeCircle then rangeCircle.Visible = false; rangeCircle.Color3 = COLOR_RANGE_OUT end
 end
 
-local function detectOpponentAttackHand(oppChar)
+function DashState.detectAttackHand(oppChar): string?
     if not oppChar then return nil end
     if type(oppChar.GetAttribute) == "function" then
         for _, attrName in ipairs({ "AttackingHand", "PunchHand", "Hand" }) do
             local v = oppChar:GetAttribute(attrName)
             if v ~= nil then
-                return tostring(v):lower()
+                return string.lower(tostring(v))
             end
         end
     end
@@ -1557,7 +1764,7 @@ local function detectOpponentAttackHand(oppChar)
     local oppOcc = oppState and oppState:FindFirstChild("Occupied")
     local handVal = oppOcc and oppOcc:FindFirstChild("AttackingHand")
     if handVal and handVal.Value ~= nil then
-        return tostring(handVal.Value):lower()
+        return string.lower(tostring(handVal.Value))
     end
     local oppHum = type(oppChar.FindFirstChildOfClass) == "function" and oppChar:FindFirstChildOfClass("Humanoid")
     local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
@@ -1573,12 +1780,145 @@ local function detectOpponentAttackHand(oppChar)
     return nil
 end
 
+function DashState.reset()
+    DashState.lastDashClk = 0
+    DashState.lastHitClk = 0
+    DashState.lastFeintClk = 0
+    DashState.lastFeintCounterClk = 0
+    DashState.lastFeintChar = nil
+    DashState.lastDispatchedToken = -1
+    DashState.lastPktSig = ""
+    DashState.lastPktClk = 0
+    DashState.attackSeq = DashState.attackSeq + 1
+    DashState.lastAtkClk = 0
+    DashState.lastAtkHeavy = nil
+    DashState.lastAtkChar = nil
+    DashState.lastAtkLanded = false
+    DashState.hitstunObj = nil
+    DashState.oppPassiveUltChar = nil
+    DashState.oppPassiveUltUntil = 0
+    DashState.localUltActive = false
+    DashState.localUltUntil = 0
+end
+
+local PASSIVE_ULT_STYLES = {
+    ["white ash"] = true,
+    whiteash = true,
+}
+
+function DashState.isEnemyPassiveUltActive(attackerChar, oppOccupied)
+    if not Config.UltSafeLogic or not attackerChar then return false end
+    if DashState.oppPassiveUltChar == attackerChar and os.clock() < DashState.oppPassiveUltUntil then
+        return true
+    end
+    if type(attackerChar.GetAttribute) == "function" then
+        for _, attr in ipairs({ "WhiteAshUlt", "PassiveUlt", "CounterUlt" }) do
+            if attackerChar:GetAttribute(attr) == true then return true end
+        end
+        if PASSIVE_ULT_STYLES[cachedOppStyleLower] and attackerChar:GetAttribute("UltimateActive") == true then
+            return true
+        end
+    end
+    if oppOccupied and type(oppOccupied.FindFirstChild) == "function" then
+        for _, childName in ipairs({ "WhiteAshUlt", "PassiveUlt", "CounterUlt" }) do
+            local c = oppOccupied:FindFirstChild(childName)
+            if c and c.Value == true then return true end
+        end
+        if PASSIVE_ULT_STYLES[cachedOppStyleLower] then
+            for _, childName in ipairs({ "Ultimate", "UsingUltimate", "InUltimate", "UltActive" }) do
+                local c = oppOccupied:FindFirstChild(childName)
+                if c and c.Value == true then return true end
+            end
+        end
+    end
+    return false
+end
+
+function DashState.isLocalUsingUlt()
+    if not Config.UltSafeLogic then return false end
+    if DashState.localUltActive then
+        if os.clock() < DashState.localUltUntil then
+            return true
+        end
+        DashState.localUltActive = false
+    end
+    if Occupied and type(Occupied.FindFirstChild) == "function" then
+        for _, childName in ipairs({ "Ultimate", "UsingUltimate", "InUltimate", "UltActive", "Cutscene", "InCutscene" }) do
+            local c = Occupied:FindFirstChild(childName)
+            if c and c.Value == true then return true end
+        end
+    end
+    if myChar and type(myChar.FindFirstChildOfClass) == "function" then
+        local hum = myChar:FindFirstChildOfClass("Humanoid")
+        local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+        if anim and type(anim.GetPlayingAnimationTracks) == "function" then
+            for _, track in ipairs(anim:GetPlayingAnimationTracks()) do
+                if track.IsPlaying and track.Name then
+                    local lname = track.Name:lower()
+                    if string.find(lname, "ult", 1, true)
+                        or string.find(lname, "cutscene", 1, true)
+                        or string.find(lname, "finisher", 1, true)
+                    then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+function DashState.isUltSuppressed()
+    if not Config.UltSafeLogic then return false end
+    if DashState.isLocalUsingUlt() then return true end
+    if cachedOpponent then
+        local oppState = States and cachedOppName ~= "" and States:FindFirstChild(cachedOppName)
+        local oppOcc = oppState and oppState:FindFirstChild("Occupied")
+        if DashState.isEnemyPassiveUltActive(cachedOpponent, oppOcc) then
+            return true
+        end
+    end
+    return false
+end
+
+function DashState.onLocalHit()
+    DashState.lastHitClk = os.clock()
+    DashState.lastAtkLanded = true
+    DashState.attackSeq = DashState.attackSeq + 1
+    cancelPendingDodge()
+end
+
+function DashState.bindCharHealth(char)
+    if DashState.healthConn then
+        pcall(function() DashState.healthConn:Disconnect() end)
+        DashState.healthConn = nil
+    end
+    DashState.lastHealth = nil
+    if not char or type(char.FindFirstChildOfClass) ~= "function" then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    DashState.lastHealth = tonumber(hum.Health)
+    if hum.HealthChanged then
+        DashState.healthConn = hum.HealthChanged:Connect(function(newHealth)
+            if not isRunning then return end
+            local num = tonumber(newHealth)
+            if not num then return end
+            local prev = DashState.lastHealth
+            DashState.lastHealth = num
+            if prev and num < (prev - 0.1) then
+                DashState.onLocalHit()
+            end
+        end)
+    end
+end
+DashState.bindCharHealth(myChar)
+
 local function performDirectionalDodge(opponentCharacter)
     local slipDir = "Right"
 
     if Config.DirectionalDodge then
-        local handLower = detectOpponentAttackHand(opponentCharacter)
-        if handLower and string.find(handLower, "left", 1, true) then
+        local handLower = DashState.detectAttackHand(opponentCharacter)
+        if type(handLower) == "string" and string.find(handLower, "left", 1, true) then
             slipDir = "Right"
         else
             slipDir = "Left"
@@ -1628,74 +1968,89 @@ local function setPropertyLock(instance, value)
 end
 Session:Add(clearPropertyLocks)
 
--- Edge-Triggered Ability Energy Refill (idle at 100%; recovers cleanly after ability use or hitstun)
-local ABILITY_REFILL_AFTER_USE_SEC   = 0.40
-local ABILITY_REFILL_AFTER_DRAIN_SEC = 0.50
-local ABILITY_REFILL_AFTER_HIT_SEC   = 0.20
-local ABILITY_BOUNCE_WINDOW_SEC      = 0.25
+-- Edge-Triggered Ability Energy Refill (idle at max; recovers cleanly after ability use or hitstun)
+local ABILITY_REFILL_AFTER_HIT_SEC = 0.20
+local AbilityState = {
+    watchInst = nil,
+    changedConn = nil,
+    destroyConn = nil,
+    refillThread = nil,
+    selfWrite = false,
+    lastVal = nil,
+    lastRefillClk = 0,
+    bounceCount = 0,
+    AFTER_USE_SEC = 0.40,
+    AFTER_DRAIN_SEC = 0.50,
+    BOUNCE_WINDOW_SEC = 0.25,
+}
 
-local abilityWatchInst = nil
-local abilityChangedConn = nil
-local abilityDestroyConn = nil
-local abilityRefillThread = nil
-local isSelfAbilityWrite = false
-local lastAbilityVal = nil
-local lastAbilityRefillClock = 0
-local abilityBounceCount = 0
+local function getAbilityMaxCap(inst)
+    local maxObj = CharacterData and findFirstChildByNames(CharacterData, { "MaxAbilityEnergy", "MaxSpecial", "MaxAbility" })
+    local maxVal = maxObj and tonumber(maxObj.Value)
+    if maxVal and maxVal > 0 then
+        return maxVal
+    end
+    local cur = inst and tonumber(inst.Value)
+    if cur and cur > 0 and cur <= 1.05 and (AbilityState.lastVal == nil or AbilityState.lastVal <= 1.05) then
+        return 1.0
+    end
+    return 100
+end
 
 local function cancelAbilityRefillTimer()
-    if abilityRefillThread then
-        Session:Cancel(abilityRefillThread)
-        abilityRefillThread = nil
+    if AbilityState.refillThread then
+        Session:Cancel(AbilityState.refillThread)
+        AbilityState.refillThread = nil
     end
 end
 
 local function cleanupAbilityWatcher()
     cancelAbilityRefillTimer()
-    if abilityChangedConn then
-        pcall(function() abilityChangedConn:Disconnect() end)
-        abilityChangedConn = nil
+    if AbilityState.changedConn then
+        pcall(function() AbilityState.changedConn:Disconnect() end)
+        AbilityState.changedConn = nil
     end
-    if abilityDestroyConn then
-        pcall(function() abilityDestroyConn:Disconnect() end)
-        abilityDestroyConn = nil
+    if AbilityState.destroyConn then
+        pcall(function() AbilityState.destroyConn:Disconnect() end)
+        AbilityState.destroyConn = nil
     end
-    abilityWatchInst = nil
-    isSelfAbilityWrite = false
-    lastAbilityVal = nil
-    abilityBounceCount = 0
+    AbilityState.watchInst = nil
+    AbilityState.selfWrite = false
+    AbilityState.lastVal = nil
+    AbilityState.bounceCount = 0
 end
 
 local function refillAbilityOnce(inst)
-    abilityRefillThread = nil
+    AbilityState.refillThread = nil
     if not isRunning or not Config.InfiniteAbility then return end
-    if not inst or not inst.Parent or inst ~= abilityWatchInst then return end
+    if not inst or not inst.Parent or inst ~= AbilityState.watchInst then return end
 
+    local cap = getAbilityMaxCap(inst)
     local cur = tonumber(inst.Value)
-    if cur and cur >= 100 then
-        lastAbilityVal = cur
-        abilityBounceCount = 0
+    if cur and cur >= cap then
+        AbilityState.lastVal = cur
+        AbilityState.bounceCount = 0
         return
     end
 
-    isSelfAbilityWrite = true
+    AbilityState.selfWrite = true
     pcall(function()
-        inst.Value = 100
+        inst.Value = cap
     end)
-    lastAbilityVal = tonumber(inst.Value) or 100
-    lastAbilityRefillClock = os.clock()
-    isSelfAbilityWrite = false
+    AbilityState.lastVal = tonumber(inst.Value) or cap
+    AbilityState.lastRefillClk = os.clock()
+    AbilityState.selfWrite = false
 end
 
 local function scheduleAbilityRefill(abilityObj, delaySec, replaceExisting)
     if not isRunning or not Config.InfiniteAbility then return end
-    if not abilityObj or not abilityObj.Parent or abilityObj ~= abilityWatchInst then return end
-    if abilityRefillThread then
+    if not abilityObj or not abilityObj.Parent or abilityObj ~= AbilityState.watchInst then return end
+    if AbilityState.refillThread then
         if not replaceExisting then return end
-        Session:Cancel(abilityRefillThread)
-        abilityRefillThread = nil
+        Session:Cancel(AbilityState.refillThread)
+        AbilityState.refillThread = nil
     end
-    abilityRefillThread = Session:Delay(delaySec, refillAbilityOnce, abilityObj)
+    AbilityState.refillThread = Session:Delay(delaySec, refillAbilityOnce, abilityObj)
 end
 
 local function syncAbilityWatcher(abilityObj)
@@ -1703,58 +2058,58 @@ local function syncAbilityWatcher(abilityObj)
         cleanupAbilityWatcher()
         return
     end
-    if abilityWatchInst == abilityObj and abilityChangedConn then
-        if (tonumber(abilityObj.Value) or 100) < 100 then
+    local cap = getAbilityMaxCap(abilityObj)
+    if AbilityState.watchInst == abilityObj and AbilityState.changedConn then
+        if (tonumber(abilityObj.Value) or cap) < cap then
             scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
         end
         return
     end
 
     cleanupAbilityWatcher()
-    abilityWatchInst = abilityObj
-    lastAbilityVal = tonumber(abilityObj.Value) or 100
+    AbilityState.watchInst = abilityObj
+    AbilityState.lastVal = tonumber(abilityObj.Value) or cap
 
-    if lastAbilityVal < 100 then
+    if AbilityState.lastVal < cap then
         refillAbilityOnce(abilityObj)
     end
 
-    abilityChangedConn = abilityObj.Changed:Connect(function(rawVal)
-        if isSelfAbilityWrite then return end
-        if not isRunning or not Config.InfiniteAbility or abilityWatchInst ~= abilityObj then return end
+    AbilityState.changedConn = abilityObj.Changed:Connect(function(rawVal)
+        if AbilityState.selfWrite then return end
+        if not isRunning or not Config.InfiniteAbility or AbilityState.watchInst ~= abilityObj then return end
 
         local newNum = tonumber(rawVal)
         if not newNum then return end
 
-        local prev = lastAbilityVal or newNum
-        lastAbilityVal = newNum
+        local targetCap = getAbilityMaxCap(abilityObj)
+        local prev = AbilityState.lastVal or newNum
+        AbilityState.lastVal = newNum
 
-        if newNum >= 100 then
-            abilityBounceCount = 0
+        if newNum >= targetCap then
+            AbilityState.bounceCount = 0
             cancelAbilityRefillTimer()
             return
         end
 
         local now = os.clock()
-        if (now - lastAbilityRefillClock) < ABILITY_BOUNCE_WINDOW_SEC then
-            -- Hitstun or post-cast server sync pushed bar < 100 shortly after refill: back off briefly and recover instead of giving up
-            abilityBounceCount = abilityBounceCount + 1
-            local bounceDelay = (abilityBounceCount >= 3) and 0.65 or 0.30
+        if (now - AbilityState.lastRefillClk) < AbilityState.BOUNCE_WINDOW_SEC then
+            AbilityState.bounceCount = AbilityState.bounceCount + 1
+            local bounceDelay = (AbilityState.bounceCount >= 3) and 0.65 or 0.30
             scheduleAbilityRefill(abilityObj, bounceDelay, false)
             return
         end
 
-        abilityBounceCount = 0
+        AbilityState.bounceCount = 0
         if newNum < prev then
-            local settleDelay = (newNum <= 0) and ABILITY_REFILL_AFTER_USE_SEC or ABILITY_REFILL_AFTER_DRAIN_SEC
+            local settleDelay = (newNum <= 0) and AbilityState.AFTER_USE_SEC or AbilityState.AFTER_DRAIN_SEC
             scheduleAbilityRefill(abilityObj, settleDelay, true)
         else
-            -- Energy moved up while still < 100 (e.g. passive gain from taking a hit after cast): ensure recovery to 100%
             scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
         end
     end)
 
-    abilityDestroyConn = abilityObj.Destroying:Connect(function()
-        if abilityWatchInst == abilityObj then
+    AbilityState.destroyConn = abilityObj.Destroying:Connect(function()
+        if AbilityState.watchInst == abilityObj then
             cleanupAbilityWatcher()
         end
     end)
@@ -1996,7 +2351,7 @@ LblNetwork  = makeTelemetryRow("Ping & M2 Target")
 LblState    = makeTelemetryRow("Stamina & Reverse")
 end
 
-local lastTelOpp, lastTelDist, lastTelStyles, lastTelNet, lastTelState = "", "", "", "", ""
+DashState.tel = { opp = "", dist = "", styles = "", net = "", state = "" }
 
 local function setLabelIfChanged(lbl, prev, text)
     if text ~= prev then
@@ -2019,6 +2374,10 @@ updateTelemetryUI = function()
         setupRangeCircleAdornee()
     end
 
+    local tel = DashState.tel
+    local statsSuffix = string.format(" | D:%d C:%d F:%d", DashState.statDodges, DashState.statCounters, DashState.statFeints)
+    local ultBadge = (DashState.isUltSuppressed and DashState.isUltSuppressed()) and " [ULT SAFE]" or ""
+
     if not cachedOpponent then
         if rangeCircle.Visible and os.clock() >= telegraphUntil then
             rangeCircle.Visible = false
@@ -2034,11 +2393,11 @@ updateTelemetryUI = function()
             or ""
         local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
 
-        lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, States and "None" or "Waiting for arena...")
-        lastTelDist   = setLabelIfChanged(LblDistance, lastTelDist, States and "Out of Range" or "Remotes Pending")
-        lastTelStyles = setLabelIfChanged(LblStyles, lastTelStyles, myStyleName .. " / N/A")
-        lastTelNet    = setLabelIfChanged(LblNetwork, lastTelNet, string.format("%s | M2 %.2fs", pingText, getEffectiveDelay(Config.M2Delay, true)))
-        lastTelState  = setLabelIfChanged(LblState, lastTelState, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
+        tel.opp    = setLabelIfChanged(LblOpponent, tel.opp, (States and "None" or "Waiting for arena...") .. ultBadge)
+        tel.dist   = setLabelIfChanged(LblDistance, tel.dist, (States and "Out of Range" or "Remotes Pending") .. statsSuffix)
+        tel.styles = setLabelIfChanged(LblStyles, tel.styles, myStyleName .. " / N/A")
+        tel.net    = setLabelIfChanged(LblNetwork, tel.net, string.format("%s | M2 %.2fs", pingText, getEffectiveDelay(Config.M2Delay, true)))
+        tel.state  = setLabelIfChanged(LblState, tel.state, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
         return
     end
 
@@ -2060,7 +2419,7 @@ updateTelemetryUI = function()
         or ""
 
     local roundedDist = currentDist and (math.floor(currentDist * 2 + 0.5) * 0.5) or nil
-    local distText = roundedDist and string.format("%.1f studs (%s)", roundedDist, (currentDist <= Config.AutoDodgeDistance) and "IN" or "OUT") or "N/A"
+    local distText = roundedDist and string.format("%.1f studs (%s)%s", roundedDist, (currentDist <= Config.AutoDodgeDistance) and "IN" or "OUT", statsSuffix) or ("N/A" .. statsSuffix)
 
     local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
     local myShort = (StylesModule[myStyleName] and StylesModule[myStyleName].ShortName) or myStyleName
@@ -2068,15 +2427,15 @@ updateTelemetryUI = function()
 
     local m2Eff = getEffectiveDelay(Config.M2Delay, true)
 
-    lastTelOpp    = setLabelIfChanged(LblOpponent, lastTelOpp, cachedOppName)
-    lastTelDist   = setLabelIfChanged(LblDistance, lastTelDist, distText)
-    lastTelStyles = setLabelIfChanged(LblStyles, lastTelStyles, string.format("%s (%s) / %s (%s)", myStyleName, myShort, oppStyleName, oppShort))
-    lastTelNet    = setLabelIfChanged(LblNetwork, lastTelNet, string.format("%s | M2 %.2fs", pingText, m2Eff))
-    lastTelState  = setLabelIfChanged(LblState, lastTelState, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
+    tel.opp    = setLabelIfChanged(LblOpponent, tel.opp, cachedOppName .. ultBadge)
+    tel.dist   = setLabelIfChanged(LblDistance, tel.dist, distText)
+    tel.styles = setLabelIfChanged(LblStyles, tel.styles, string.format("%s (%s) / %s (%s)", myStyleName, myShort, oppStyleName, oppShort))
+    tel.net    = setLabelIfChanged(LblNetwork, tel.net, string.format("%s | M2 %.2fs", pingText, m2Eff))
+    tel.state  = setLabelIfChanged(LblState, tel.state, string.format("%s%s | Rev: %s", staminaText, guardText, reverseStatus))
 end
 
 Session:Spawn(function()
-    while isRunning and ENV.LOADED_RZOUBG do
+    while isRunning and Session.active do
         pcall(updateTelemetryUI)
         task.wait(0.75)
     end
@@ -2092,9 +2451,10 @@ addToggle(CombatForm, "Auto Dodge", "Automatically slip-dashes incoming light, h
 addToggle(CombatForm, "Directional Dodge", "Slips opposite to the opponent's attacking fist.", "DirectionalDodge")
 addToggle(CombatForm, "Anti-Feint", "Cancels pending dodge and counters enemy feints with M1.", "AntiFeint")
 addToggle(CombatForm, "Auto Counter M2", "Throws a fast M1 counter on non-ultimate heavy startup.", "AutoCounter")
-addToggle(CombatForm, "Spam M1 Chain", "Hold M1 to rapidly spam light punches (yields to Auto Dodge).", "PerfectPunch", function(v)
+addToggle(CombatForm, "Spam M1 Chain", "Hold Light (Mobile) or M1 (PC/Gamepad) for combo-synced M1 chain.", "PerfectPunch", function(v)
     if not v then stopPerfectPunchChain() end
 end)
+addToggle(CombatForm, "White Ash & Ult Safe", "No dash/punch vs Enemy White Ash Ult; pauses automation during your Ult.", "UltSafeLogic")
 addToggle(CombatForm, "Smart Stamina Guard", "Skips Auto Dodge when stamina drops below threshold.", "SmartStaminaGuard")
 addSlider(CombatForm, "Min Dodge Stamina", "Minimum stamina % required for Auto Dodge.", 0, 50, 1, "%.0f%%", "MinStaminaToDodge")
 
@@ -2249,7 +2609,8 @@ addToggle(BlatantForm, "Ghost Ability Counter", "Fires Ghost special push automa
 end)
 
 addToggle(BlatantForm, "Infinite Ability Energy", "Refills AbilityEnergy to 100% once after each ability use (no lock).", "InfiniteAbility", function(v)
-    local abilityObj = CharacterData and CharacterData:FindFirstChild("AbilityEnergy")
+    local abilityObj = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
+        or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
     syncAbilityWatcher(v and abilityObj or nil)
 end)
 
@@ -2289,7 +2650,9 @@ addButton(ConfigForm, "Load Saved Settings", "Restores configuration from RZOHub
             if Config.NoReverseInputs then lockValue = false end
             setPropertyLock(Occupied.ReverseInputs, lockValue)
         end
-        syncAbilityWatcher(Config.InfiniteAbility and (CharacterData and CharacterData:FindFirstChild("AbilityEnergy")) or nil)
+        local abilTarget = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
+            or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+        syncAbilityWatcher(Config.InfiniteAbility and abilTarget or nil)
         pcall(function() Window.UIBlur = Config.UIBlur end)
         pcall(function() Window.Dropshadow = Config.Dropshadow end)
         setFloatingIconVisible(Config.ShowToggleIcon)
@@ -2389,9 +2752,8 @@ local function clearPlayerStateBindings()
     stopPerfectPunchChain()
     isHoldingM2 = false
     lastManualM1Clock, lastManualM2Clock, lastSpamClock, lastPunchAttempt = 0, 0, 0, 0
-    if DashState then
-        DashState.lastDashClk, DashState.lastHitClk, DashState.lastFeintClk = 0, 0, 0
-        DashState.lastDispatchedToken, DashState.lastPktSig, DashState.lastPktClk = -1, "", 0
+    if DashState and DashState.reset then
+        DashState.reset()
     end
     activeSpoofVector = nil
     refreshOpponentCache()
@@ -2451,29 +2813,62 @@ local function bindPlayerState(stateFolder)
                 cachedDashingObj = folder:FindFirstChild("Dashing")
                 cachedAttackingObj = folder:FindFirstChild("Attacking")
                 cachedBlockingObj = folder:FindFirstChild("Blocking")
+                if DashState then
+                    DashState.hitstunObj = findFirstChildByNames(folder, { "Hitstun", "Staggered", "Stun" })
+                end
                 if cachedStunnedObj then
                     values:Connect(cachedStunnedObj.Changed, function(stunned)
                         if stunned == true then
-                            if DashState then DashState.lastHitClk = os.clock() end
-                            cancelPendingDodge()
-                        elseif Config.InfiniteAbility and abilityWatchInst and abilityWatchInst.Parent then
-                            if (tonumber(abilityWatchInst.Value) or 100) < 100 then
-                                scheduleAbilityRefill(abilityWatchInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
+                            if DashState then DashState.onLocalHit() else cancelPendingDodge() end
+                        elseif Config.InfiniteAbility then
+                            local abilInst = AbilityState and AbilityState.watchInst
+                            if abilInst and abilInst.Parent then
+                                local cap = getAbilityMaxCap(abilInst)
+                                if (tonumber(abilInst.Value) or cap) < cap then
+                                    scheduleAbilityRefill(abilInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
+                                end
                             end
+                        end
+                    end)
+                end
+                if cachedDashingObj then
+                    values:Connect(cachedDashingObj.Changed, function(dashing)
+                        if dashing == true and DashState then
+                            DashState.localUltActive = false
+                        end
+                    end)
+                end
+                if DashState and DashState.hitstunObj then
+                    values:Connect(DashState.hitstunObj.Changed, function(inHitstun)
+                        if inHitstun == true then
+                            DashState.onLocalHit()
                         end
                     end)
                 end
                 if cachedRagdollObj then
                     values:Connect(cachedRagdollObj.Changed, function(ragdolled)
                         if ragdolled == true then
-                            if DashState then DashState.lastHitClk = os.clock() end
-                            cancelPendingDodge()
+                            if DashState then DashState.onLocalHit() else cancelPendingDodge() end
                         end
                     end)
                 end
                 if cachedAttackingObj then
                     values:Connect(cachedAttackingObj.Changed, function(attacking)
-                        if not attacking and isHoldingM1 and Config.PerfectPunch then values:Defer(tryChainPunch) end
+                        if attacking == true then
+                            local now = os.clock()
+                            local m2Lock = (DashState and DashState.LOCAL_M2_LOCKOUT_SEC) or 0.70
+                            if Config.PerfectPunch and not isMenuOpen and not isHoldingM2
+                                and (now - lastManualM2Clock) >= m2Lock
+                                and (not DashState or (now - DashState.m1LastScriptPunchClk) >= 0.14)
+                            then
+                                lastManualM1Clock = now
+                                if DashState and DashState.tryStartMobileM1Hold then
+                                    DashState.tryStartMobileM1Hold()
+                                end
+                            end
+                        elseif isHoldingM1 and Config.PerfectPunch then
+                            values:Defer(tryChainPunch, true)
+                        end
                     end)
                 end
             end
@@ -2496,7 +2891,8 @@ local function bindPlayerState(stateFolder)
             if not folder then return end
             cachedStaminaObj = findFirstChildByNames(folder, {"Stamina", "CurrentStamina", "Energy"})
             cachedBlockObj = findFirstChildByNames(folder, {"BlockHealth", "Guard", "Block", "Shield"})
-            syncAbilityWatcher(Config.InfiniteAbility and folder:FindFirstChild("AbilityEnergy") or nil)
+            local abilObj = folder:FindFirstChild("AbilityEnergy") or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+            syncAbilityWatcher(Config.InfiniteAbility and abilObj or nil)
         end
         if folder then
             local scope = replaceStateScope("CharacterData")
@@ -2546,6 +2942,10 @@ bindStatesFolder()
 
 trackConn("CharRemoving", LocalPlayer.CharacterRemoving:Connect(function(char)
     if not isRunning or char ~= myChar then return end
+    if DashState and DashState.healthConn then
+        pcall(function() DashState.healthConn:Disconnect() end)
+        DashState.healthConn = nil
+    end
     myChar, myHrp = nil, nil
     bindPlayerState(nil)
     if resetMatchVisuals then resetMatchVisuals() end
@@ -2559,61 +2959,364 @@ trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
     lastManualM1Clock = 0
     lastManualM2Clock = 0
     lastSpamClock = 0
-    if DashState then
-        DashState.lastDashClk, DashState.lastHitClk, DashState.lastFeintClk = 0, 0, 0
-        DashState.lastDispatchedToken, DashState.lastPktSig, DashState.lastPktClk = -1, "", 0
+    if DashState and DashState.reset then
+        DashState.reset()
     end
     myChar = char
     local root = char:WaitForChild("HumanoidRootPart", 5)
     if not isRunning or LocalPlayer.Character ~= char then return end
     myHrp = root
+    if DashState and DashState.bindCharHealth then
+        DashState.bindCharHealth(char)
+    end
     if States then bindPlayerState(States:FindFirstChild(LocalPlayer.Name)) end
     setupRangeCircleAdornee()
     applyCameraSettings()
 end))
 
 -- =============================================================================
--- SPAM M1 & MANUAL INPUT HOOKS + ATTACK INTERCEPTION ENGINE
+-- SPAM M1 (PC / ANDROID MOBILE / GAMEPAD) + ATTACK INTERCEPTION ENGINE
 -- =============================================================================
-trackConn("PerfectPunchBegan", UserInputService.InputBegan:Connect(function(input, gp)
-    if not isRunning or gp or isMenuOpen then return end
-    local now = os.clock()
-    if input.UserInputType == Enum.UserInputType.MouseButton2 then
-        isHoldingM2 = true
-        lastManualM2Clock = now
-        stopPerfectPunchChain()
-        return
+do
+    local function classifyUiRoleByText(textLower)
+        if not textLower or textLower == "" then return nil end
+        if string.find(textLower, "thumbstick", 1, true)
+            or string.find(textLower, "joystick", 1, true)
+            or string.find(textLower, "jump", 1, true)
+            or string.find(textLower, "dash", 1, true)
+            or string.find(textLower, "dodge", 1, true)
+            or string.find(textLower, "block", 1, true)
+            or string.find(textLower, "guard", 1, true)
+            or string.find(textLower, "feint", 1, true)
+            or string.find(textLower, "special", 1, true)
+            or string.find(textLower, "ability", 1, true)
+            or string.find(textLower, "ult", 1, true)
+            or string.find(textLower, "emote", 1, true)
+            or string.find(textLower, "chat", 1, true)
+        then
+            return "ignored"
+        end
+        if string.find(textLower, "heavy", 1, true) or string.find(textLower, "m2", 1, true) then
+            return "heavy"
+        end
+        if string.find(textLower, "light", 1, true)
+            or string.find(textLower, "punch", 1, true)
+            or string.find(textLower, "m1", 1, true)
+            or string.find(textLower, "jab", 1, true)
+            or string.find(textLower, "attack", 1, true)
+        then
+            return "light"
+        end
+        return nil
     end
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+
+    local function classifyGuiObject(guiObj, rootStop, scanDesc)
+        local role = classifyUiRoleByText(guiObj.Name:lower())
+        if role then return role end
+        if guiObj:IsA("TextButton") or guiObj:IsA("TextLabel") then
+            role = classifyUiRoleByText(tostring(guiObj.Text or ""):lower())
+            if role then return role end
+        end
+        if scanDesc then
+            for _, desc in ipairs(guiObj:GetDescendants()) do
+                local dRole = classifyUiRoleByText(desc.Name:lower())
+                if dRole then return dRole end
+                if desc:IsA("TextLabel") or desc:IsA("TextButton") then
+                    dRole = classifyUiRoleByText(tostring(desc.Text or ""):lower())
+                    if dRole then return dRole end
+                end
+            end
+        end
+        local cur = guiObj.Parent
+        for _ = 1, 3 do
+            if not cur or cur == rootStop or cur:IsA("ScreenGui") then break end
+            local pRole = classifyUiRoleByText(cur.Name:lower())
+            if pRole then return pRole end
+            cur = cur.Parent
+        end
+        return nil
+    end
+
+    local function isSiblingOfCombatButtons(btn, pg)
+        local parent = btn and btn.Parent
+        if not parent or parent == pg or parent:IsA("ScreenGui") then return false end
+        local children = parent:GetChildren()
+        if #children > 16 then return false end
+        local hits = 0
+        for _, sib in ipairs(children) do
+            if sib ~= btn and sib:IsA("GuiObject") then
+                local r = classifyGuiObject(sib, pg, true)
+                if r == "heavy" or r == "ignored" then
+                    hits = hits + 1
+                end
+            end
+        end
+        return hits >= 2
+    end
+
+    local function classifyTouchAtPos(pos)
+        local ok, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+        if not ok or not pg or type(pg.GetGuiObjectsAtPosition) ~= "function" then
+            return false, false, false
+        end
+        local okObjs, objs = pcall(function() return pg:GetGuiObjectsAtPosition(pos.X, pos.Y) end)
+        if not okObjs or type(objs) ~= "table" then return false, false, false end
+        local foundLight = false
+        for _, guiObj in ipairs(objs) do
+            local isBtn = guiObj:IsA("GuiButton")
+            local role = classifyGuiObject(guiObj, pg, isBtn)
+            if role == "ignored" then return true, false, false
+            elseif role == "heavy" then return true, false, true
+            elseif role == "light" or (isBtn and isSiblingOfCombatButtons(guiObj, pg)) then
+                foundLight = true
+            end
+        end
+        return false, foundLight, false
+    end
+
+    local function activateM1HoldNow(touchObj, gpObj, mouseHold)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
+        DashState.m1MouseHeld = (mouseHold == true)
+        DashState.m1HeldTouch = touchObj
+        DashState.m1HeldGamepad = gpObj
+        if DashState.isM1HoldDead() then
+            stopPerfectPunchChain()
+            return
+        end
         lastManualM1Clock = now
-        lastPunchAttempt = now
-        if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= LOCAL_M2_LOCKOUT_SEC then
+        if not isHoldingM1 then
             isHoldingM1 = true
-            lastSpamClock = now
+            lastSpamClock = 0
+            tryChainPunch(true)
             startPerfectPunchLoop()
         end
     end
-end))
 
-trackConn("PerfectPunchEnded", UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 then
-        stopPerfectPunchChain()
-    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-        isHoldingM2 = false
+    local function armHoldToSpam(touchObj, gpObj, waitSec, mouseHold)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen or isHoldingM1 then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
+        local delaySec = tonumber(waitSec) or DashState.HOLD_TO_SPAM_SEC
+        if delaySec <= 0.01 then
+            activateM1HoldNow(touchObj, gpObj, mouseHold)
+            return
+        end
+        DashState.cancelM1HoldArm()
+        local armGen = DashState.m1HoldArmGen
+        DashState.m1HoldArmThread = Session:Delay(delaySec, function()
+            DashState.m1HoldArmThread = nil
+            if armGen ~= DashState.m1HoldArmGen or not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+            if touchObj and not DashState.m1ActiveTouches[touchObj] then return end
+            if mouseHold then
+                local okDown, down = pcall(function()
+                    return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+                end)
+                if okDown and not down then return end
+            end
+            activateM1HoldNow(touchObj, gpObj, mouseHold)
+        end)
     end
-end))
 
-trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
-    isHoldingM2 = false
-    stopPerfectPunchChain()
-end))
+    function DashState.tryStartMobileM1Hold(explicitTouch)
+        if not isRunning or not Config.PerfectPunch or isMenuOpen or isHoldingM1 then return end
+        local now = os.clock()
+        if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
+        if explicitTouch and DashState.m1ActiveTouches[explicitTouch] then
+            local rec = DashState.m1ActiveTouches[explicitTouch]
+            armHoldToSpam(explicitTouch, nil, math.max(0, DashState.HOLD_TO_SPAM_SEC - (now - rec.start)), false)
+            return
+        end
+        local bestTouch, bestClk = nil, -1
+        for tObj, rec in pairs(DashState.m1ActiveTouches) do
+            local st = tObj.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                DashState.m1ActiveTouches[tObj] = nil
+            elseif not rec.ignored and (now - rec.start) <= 2.5 and rec.start > bestClk then
+                bestTouch, bestClk = tObj, rec.start
+            end
+        end
+        if bestTouch then
+            armHoldToSpam(bestTouch, nil, math.max(0, DashState.HOLD_TO_SPAM_SEC - (now - bestClk)), false)
+            return
+        end
+        local bestGp, gpClk = nil, -1
+        for gpObj, sClk in pairs(DashState.m1ActiveGamepads) do
+            local st = gpObj.UserInputState
+            if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel then
+                DashState.m1ActiveGamepads[gpObj] = nil
+            elseif (now - sClk) <= 2.5 and sClk > gpClk then
+                bestGp, gpClk = gpObj, sClk
+            end
+        end
+        if bestGp then
+            armHoldToSpam(nil, bestGp, math.max(0, DashState.HOLD_TO_SPAM_SEC - (now - gpClk)), false)
+            return
+        end
+        local okMouse, mouseDown = pcall(function()
+            return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        end)
+        if okMouse and mouseDown then
+            armHoldToSpam(nil, nil, DashState.HOLD_TO_SPAM_SEC, true)
+        end
+    end
+
+    local function bindCombatUiButton(btn)
+        if not btn or DashState.m1HookedButtons[btn] or not btn:IsA("GuiButton") then return end
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local role = classifyGuiObject(btn, pg, true)
+        if role ~= "light" and role ~= "heavy" then
+            if isSiblingOfCombatButtons(btn, pg) then
+                role = "light"
+            else
+                return
+            end
+        end
+        DashState.m1HookedButtons[btn] = true
+        trackConn(nil, btn.InputBegan:Connect(function(input)
+            if not isRunning or isMenuOpen then return end
+            local ut = input and input.UserInputType
+            if ut ~= Enum.UserInputType.Touch and ut ~= Enum.UserInputType.MouseButton1 then return end
+            local now = os.clock()
+            if role == "heavy" then
+                DashState.m1HeavyTouch = input
+                isHoldingM2 = true
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+                return
+            end
+            lastManualM1Clock = now
+            lastPunchAttempt = now
+            if ut == Enum.UserInputType.Touch then
+                DashState.m1ActiveTouches[input] = { start = now, ignored = false, armed = true }
+                if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= DashState.LOCAL_M2_LOCKOUT_SEC then
+                    armHoldToSpam(input, nil, DashState.HOLD_TO_SPAM_SEC, false)
+                end
+            else
+                if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= DashState.LOCAL_M2_LOCKOUT_SEC then
+                    armHoldToSpam(nil, nil, DashState.HOLD_TO_SPAM_SEC, true)
+                end
+            end
+        end))
+    end
+
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pg then
+            for _, inst in ipairs(pg:GetDescendants()) do
+                if inst:IsA("GuiButton") then bindCombatUiButton(inst) end
+            end
+            trackConn("MobileUiScan", pg.DescendantAdded:Connect(function(inst)
+                if inst:IsA("GuiButton") then Session:Defer(bindCombatUiButton, inst) end
+            end))
+        end
+    end)
+
+    local function releaseTouch(input)
+        DashState.m1ActiveTouches[input] = nil
+        if DashState.m1HeavyTouch == input then
+            DashState.m1HeavyTouch = nil
+            isHoldingM2 = false
+        end
+        if DashState.m1HeldTouch == input then
+            stopPerfectPunchChain()
+        elseif DashState.m1HoldArmThread and next(DashState.m1ActiveTouches) == nil and not DashState.m1MouseHeld then
+            DashState.cancelM1HoldArm()
+        end
+    end
+
+    local function isGamepad(ut)
+        return ut == Enum.UserInputType.Gamepad1
+            or ut == Enum.UserInputType.Gamepad2
+            or ut == Enum.UserInputType.Gamepad3
+            or ut == Enum.UserInputType.Gamepad4
+    end
+
+    trackConn("PerfectPunchBegan", UserInputService.InputBegan:Connect(function(input, gp)
+        if not isRunning then return end
+        local now = os.clock()
+        if input.UserInputType == Enum.UserInputType.Touch then
+            if isMenuOpen then return end
+            local existing = DashState.m1ActiveTouches[input]
+            if existing and existing.armed then return end
+            local ignored, isLight, isHeavyBtn = classifyTouchAtPos(input.Position)
+            if isHeavyBtn then
+                DashState.m1ActiveTouches[input] = { start = now, ignored = true }
+                DashState.m1HeavyTouch = input
+                isHoldingM2 = true
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+                return
+            end
+            if not existing then
+                DashState.m1ActiveTouches[input] = { start = now, ignored = ignored }
+            end
+            if not ignored and isLight and Config.PerfectPunch and not isHoldingM2
+                and (now - lastManualM2Clock) >= DashState.LOCAL_M2_LOCKOUT_SEC
+            then
+                DashState.m1ActiveTouches[input].armed = true
+                lastManualM1Clock = now
+                lastPunchAttempt = now
+                armHoldToSpam(input, nil, DashState.HOLD_TO_SPAM_SEC, false)
+            end
+            return
+        end
+
+        if gp or isMenuOpen then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isHoldingM2 = true
+            lastManualM2Clock = now
+            stopPerfectPunchChain()
+            return
+        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            lastManualM1Clock = now
+            lastPunchAttempt = now
+            if Config.PerfectPunch and not isHoldingM2 and (now - lastManualM2Clock) >= DashState.LOCAL_M2_LOCKOUT_SEC then
+                armHoldToSpam(nil, nil, DashState.HOLD_TO_SPAM_SEC, true)
+            end
+            return
+        end
+        if isGamepad(input.UserInputType) then
+            DashState.m1ActiveGamepads[input] = now
+        end
+    end))
+
+    trackConn("PerfectPunchEnded", UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch then
+            releaseTouch(input)
+        elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+            stopPerfectPunchChain()
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+            isHoldingM2 = false
+        elseif isGamepad(input.UserInputType) then
+            DashState.m1ActiveGamepads[input] = nil
+            if DashState.m1HeldGamepad == input then
+                stopPerfectPunchChain()
+            end
+        end
+    end))
+
+    if UserInputService.TouchEnded then
+        trackConn("PerfectPunchTouchEnd", UserInputService.TouchEnded:Connect(releaseTouch))
+    end
+
+    trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
+        table.clear(DashState.m1ActiveTouches)
+        table.clear(DashState.m1ActiveGamepads)
+        DashState.m1HeavyTouch = nil
+        isHoldingM2 = false
+        stopPerfectPunchChain()
+    end))
+end
 
 local MAX_FEATURE_RANGE = 15.0
-local MAX_HELD_HEAVY_SEC = 2.0
 
 local IGNORED_ANIM_TOKENS = {
     "idle", "walk", "run", "jump", "fall", "climb", "swim",
-    "dash", "dodge", "block", "guard", "stun", "hit"
+    "dash", "dodge", "block", "guard", "stun", "hit",
+    "feint", "stance", "pose", "equip", "breath", "emote", "taunt", "stagger", "knockback", "recovery",
 }
 
 local function isIgnoredAnimName(lowerName)
@@ -2624,6 +3327,97 @@ local function isIgnoredAnimName(lowerName)
         end
     end
     return false
+end
+
+function DashState.isActionTrack(track)
+    if not track or not track.IsPlaying then return false end
+    local prio = track.Priority
+    if prio and Enum and Enum.AnimationPriority then
+        if prio == Enum.AnimationPriority.Core
+            or prio == Enum.AnimationPriority.Idle
+            or prio == Enum.AnimationPriority.Movement
+        then
+            return false
+        end
+    end
+    local tName = track.Name and track.Name:lower() or ""
+    if isIgnoredAnimName(tName) then
+        return false
+    end
+    return true
+end
+
+function DashState.isFeinting(attackerChar, oppOccupied)
+    if not attackerChar then return false end
+    if type(attackerChar.GetAttribute) == "function" then
+        for _, attrName in ipairs({ "Feint", "Feinting", "IsFeinting", "FeintActive", "DidFeint" }) do
+            if attackerChar:GetAttribute(attrName) == true then
+                return true
+            end
+        end
+    end
+    if oppOccupied and type(oppOccupied.FindFirstChild) == "function" then
+        for _, childName in ipairs({ "Feint", "Feinting", "IsFeinting", "FeintActive", "DidFeint" }) do
+            local child = oppOccupied:FindFirstChild(childName)
+            if child and child.Value == true then
+                return true
+            end
+        end
+    end
+    local oppHum = type(attackerChar.FindFirstChildOfClass) == "function" and attackerChar:FindFirstChildOfClass("Humanoid")
+    local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
+    if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
+        for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
+            if track.IsPlaying and track.Name then
+                if string.find(track.Name:lower(), "feint", 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Detects M2->M1, M1->M2 rapid feint-cancels and trailing packets of an active feint.
+-- Returns: isFeintDetected (boolean), shouldFireCounter (boolean)
+function DashState.classifyFeintTransition(attackerChar, isHeavy, isUltimate, oppOccupied, pktNow)
+    if DashState.isFeinting(attackerChar, oppOccupied) then
+        local canEmit = (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
+        return true, canEmit
+    end
+    -- Post-feint tail suppression: ignore companion packet fired right after a feint
+    if DashState.lastFeintChar == attackerChar
+        and (pktNow - DashState.lastFeintClk) < DashState.POST_FEINT_LOCKOUT_SEC
+    then
+        return true, false
+    end
+    -- Cross-type rapid cancel: M2 -> M1 or M1 -> M2 while previous non-ult attack has not landed
+    if not isUltimate
+        and DashState.lastAtkChar == attackerChar
+        and DashState.lastAtkHeavy ~= nil
+        and DashState.lastAtkHeavy ~= isHeavy
+        and not DashState.lastAtkLanded
+    then
+        local dt = pktNow - DashState.lastAtkClk
+        local styleOff = STYLE_M2_OFFSET[cachedOppStyleLower] or 0
+        if DashState.lastAtkHeavy == true and isHeavy == false then
+            -- M2 -> M1 feint cancel (also catches held M2 canceled into M1 while watch is active)
+            local m2Window = DashState.FEINT_M2_TO_M1_SEC + math.min(styleOff, 0.0)
+            if styleOff > 0 then
+                m2Window = DashState.FEINT_M2_TO_M1_SEC + math.min(styleOff, 0.12)
+            end
+            if activeDodgeThread ~= nil or dt < m2Window then
+                return true, (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
+            end
+        elseif DashState.lastAtkHeavy == false and isHeavy == true then
+            -- M1 -> M2 feint cancel (only while M1 has not finished/connected)
+            local m1Window = DashState.FEINT_M1_TO_M2_SEC + math.min(styleOff, 0.0)
+            if dt < m1Window or (activeDodgeThread ~= nil and dt < 0.42) then
+                return true, (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
+            end
+        end
+    end
+    return false, false
 end
 
 local function hasHoldAttribute(obj)
@@ -2686,24 +3480,54 @@ local function isOpponentInterrupted(oppOccupied)
     return false
 end
 
-local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist)
+local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq)
     activeDodgeThread = nil
     if token ~= dodgeGeneration then return end
     if DashState and token == DashState.lastDispatchedToken then return end
+    if DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq then return end
     if not isRunning or not Config.AutoDodge then return end
+    if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
     if not cachedOpponent or cachedOpponent ~= attackerCharacter or not cachedOpponent.Parent then return end
     if DashState and type(scheduledAt) == "number" and (scheduledAt <= DashState.lastFeintClk or scheduledAt < DashState.lastHitClk) then
         return
     end
+    local nowClk = os.clock()
+    if DashState and DashState.lastFeintChar == attackerCharacter and DashState.lastFeintClk > 0
+        and (nowClk - DashState.lastFeintClk) < DashState.POST_FEINT_LOCKOUT_SEC
+    then
+        return
+    end
+    if DashState and DashState.lastHitClk > 0 and (nowClk - DashState.lastHitClk) < DashState.POST_HIT_NO_DASH_SEC then
+        return
+    end
     if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return end
+    if DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true then return end
     if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return end
     if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return end
-    if DashState and (os.clock() - DashState.lastDashClk) < 0.24 then return end
+    local dashCooldown = (DashState and DashState.DASH_COOLDOWN_SEC) or 0.24
+    if DashState and (nowClk - DashState.lastDashClk) < dashCooldown then return end
 
     if States and attackerCharacter.Name then
         local oppState = States:FindFirstChild(attackerCharacter.Name)
         local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
         if oppOccupied then
+            if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
+                DashState.lastFeintClk = nowClk
+                DashState.lastFeintChar = attackerCharacter
+                DashState.lastAtkHeavy = nil
+                DashState.lastAtkChar = nil
+                flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
+                if Config.AntiFeint and (nowClk - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC then
+                    local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
+                    local inRangeChk = (not Config.EnforceDistance)
+                        or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
+                    if inRangeChk and canCounterNow() then
+                        DashState.lastFeintCounterClk = nowClk
+                        fireM1Punch()
+                    end
+                end
+                return
+            end
             if isOpponentInterrupted and isOpponentInterrupted(oppOccupied) then
                 return
             end
@@ -2714,7 +3538,12 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
                 local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
                 if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
                     for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
-                        if track.IsPlaying then
+                        if DashState and DashState.isActionTrack then
+                            if DashState.isActionTrack(track) then
+                                hasSwingAnim = true
+                                break
+                            end
+                        elseif track.IsPlaying then
                             local tName = track.Name and track.Name:lower() or ""
                             if not (isIgnoredAnimName and isIgnoredAnimName(tName)) then
                                 hasSwingAnim = true
@@ -2762,22 +3591,24 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     dodgeGeneration = dodgeGeneration + 1
     if DashState then
         DashState.lastDispatchedToken = token
-        DashState.lastDashClk = os.clock()
+        DashState.lastDashClk = nowClk
+        DashState.statDodges = (DashState.statDodges or 0) + 1
     end
     performDirectionalDodge(attackerCharacter)
 end
 
-local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist)
+local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
     cancelPendingDodge()
     local token = dodgeGeneration
-    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge, token, attackerCharacter, scheduledAt or os.clock(), startDist)
+    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge, token, attackerCharacter, scheduledAt or os.clock(), startDist, watchSeq)
 end
 
-local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist)
+local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
     cancelPendingDodge()
     local token = dodgeGeneration
     local startTime = os.clock()
     local watchScheduledAt = scheduledAt or startTime
+    local maxHeldSec = (DashState and DashState.MAX_HELD_HEAVY_SEC) or 2.0
 
     local oppState = States and States:FindFirstChild(attackerCharacter.Name)
     local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
@@ -2788,9 +3619,15 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
     if oppAnimator and oppAnimator.AnimationPlayed then
         activeHeavyAnimConn = oppAnimator.AnimationPlayed:Connect(function(animTrack)
             if token ~= dodgeGeneration then return end
-            local tName = animTrack and animTrack.Name and animTrack.Name:lower() or ""
-            if not isIgnoredAnimName(tName) then
-                lastSwingAnimClock = os.clock()
+            if DashState and DashState.isActionTrack then
+                if DashState.isActionTrack(animTrack) then
+                    lastSwingAnimClock = os.clock()
+                end
+            else
+                local tName = animTrack and animTrack.Name and animTrack.Name:lower() or ""
+                if not isIgnoredAnimName(tName) then
+                    lastSwingAnimClock = os.clock()
+                end
             end
         end)
     end
@@ -2801,14 +3638,17 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
         while isRunning and token == dodgeGeneration do
             local now = os.clock()
             local elapsed = now - startTime
-            if elapsed >= MAX_HELD_HEAVY_SEC then
+            if elapsed >= maxHeldSec then
                 dodgeGeneration = dodgeGeneration + 1
                 cleanupHeavyAnimConn()
                 activeDodgeThread = nil
                 return
             end
-            if (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
+            if (DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq)
+                or (DashState and DashState.isUltSuppressed and DashState.isUltSuppressed())
+                or (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
                 or (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
+                or (DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true)
                 or not attackerCharacter.Parent
                 or isOpponentInterrupted(oppOccupied)
             then
@@ -2817,7 +3657,28 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 activeDodgeThread = nil
                 return
             end
+            if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
+                dodgeGeneration = dodgeGeneration + 1
+                cleanupHeavyAnimConn()
+                activeDodgeThread = nil
+                DashState.lastFeintClk = now
+                DashState.lastFeintChar = attackerCharacter
+                DashState.lastAtkHeavy = nil
+                DashState.lastAtkChar = nil
+                flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
+                if Config.AntiFeint and (now - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC then
+                    local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
+                    local inRangeChk = (not Config.EnforceDistance)
+                        or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
+                    if inRangeChk and canCounterNow() then
+                        DashState.lastFeintCounterClk = now
+                        fireM1Punch()
+                    end
+                end
+                return
+            end
 
+            local attackingVal = oppOccupied and oppOccupied:FindFirstChild("Attacking")
             local holdingNow = isOpponentHoldingHeavy(attackerCharacter, oppState, oppOccupied, oppAnimator)
             if holdingNow then
                 if not detectedHold then
@@ -2825,14 +3686,19 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                     holdStartClock = now
                     flashAttackTelegraph(COLOR_TELEGRAPH_HOLD, 0.90)
                 elseif lastSwingAnimClock > holdStartClock and (now - holdStartClock) >= 0.04 then
-                    -- New attack swing played while holding -> released
+                    -- New action swing played while holding -> released
                     break
                 end
             elseif detectedHold then
-                -- Hold state/pause just released without stun/ragdoll/dash interruption
+                -- If Attacking already flipped false without a new action swing, treat as canceled/feinted
+                if attackingVal and attackingVal.Value == false and lastSwingAnimClock <= holdStartClock then
+                    dodgeGeneration = dodgeGeneration + 1
+                    cleanupHeavyAnimConn()
+                    activeDodgeThread = nil
+                    return
+                end
                 break
             else
-                local attackingVal = oppOccupied and oppOccupied:FindFirstChild("Attacking")
                 if elapsed >= 0.18 and attackingVal and attackingVal.Value == false then
                     -- Heavy windup aborted early before releasing
                     dodgeGeneration = dodgeGeneration + 1
@@ -2843,7 +3709,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist)
+                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
                     return
                 end
             end
@@ -2853,21 +3719,91 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
 
         cleanupHeavyAnimConn()
         if not isRunning or token ~= dodgeGeneration then return end
+        if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
+            dodgeGeneration = dodgeGeneration + 1
+            activeDodgeThread = nil
+            return
+        end
+        if DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq then
+            return
+        end
 
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
-        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge, token, attackerCharacter, watchScheduledAt, startDist)
+        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge, token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
     end)
 end
 
 local function bindAttackListener()
+    if TryPunch and TryPunch.Event then
+        trackConn("MobileTryPunch", TryPunch.Event:Connect(function()
+            if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+            local now = os.clock()
+            if DashState and (now - DashState.m1LastScriptPunchClk) < 0.06 then return end
+            lastManualM1Clock = now
+            lastPunchAttempt = now
+            local m2Lock = (DashState and DashState.LOCAL_M2_LOCKOUT_SEC) or 0.70
+            if not isHoldingM2 and (now - lastManualM2Clock) >= m2Lock and DashState and DashState.tryStartMobileM1Hold then
+                DashState.tryStartMobileM1Hold()
+            end
+        end))
+    end
     if not ReplicateTryAttack then return end
 trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(payload)
     if not isRunning then return end
     if type(payload) ~= "table" then return end
 
     local attackerCharacter = payload[2]
-    if not attackerCharacter or attackerCharacter == myChar then
+    if not attackerCharacter then
+        return
+    end
+
+    -- Zero-Copy Binary Buffer String Extraction (bounds-checked)
+    local rawBuf: any = payload[1]
+    local attackStr
+    if type(rawBuf) == "buffer" then
+        local bLen = buffer.len(rawBuf)
+        if bLen < 6 then return end
+        local strLen = buffer.readu32(rawBuf, 2)
+        if strLen < 20 or (6 + strLen) > bLen then return end
+        attackStr = buffer.readstring(rawBuf, 6, strLen)
+    elseif type(rawBuf) == "string" then
+        attackStr = rawBuf
+    else
+        return
+    end
+
+    if not attackStr or #attackStr < 20 then return end
+
+    -- Zero-allocation direct byte evaluation
+    local isHeavy    = (string.byte(attackStr, 5) == 49)
+    local isUltimate = (string.byte(attackStr, 6) == 49)
+    local isFeint    = (string.byte(attackStr, 20) == 49)
+
+    -- Authoritative Self-Packet Awareness (Local Ult Safe, Mobile Heavy Lockout & Mobile Light Hold)
+    if attackerCharacter == myChar then
+        local now = os.clock()
+        if DashState then
+            if isUltimate and Config.UltSafeLogic then
+                DashState.localUltActive = true
+                DashState.localUltUntil = now + (DashState.LOCAL_ULT_MAX_SEC or 8.0)
+                cancelPendingDodge()
+                stopPerfectPunchChain()
+                return
+            end
+            DashState.localUltActive = false
+            if isHeavy then
+                lastManualM2Clock = now
+                stopPerfectPunchChain()
+            elseif not isFeint and Config.PerfectPunch
+                and (now - (DashState.m1LastScriptPunchClk or 0)) >= 0.12
+                and not isHoldingM2
+                and (now - lastManualM2Clock) >= (DashState.LOCAL_M2_LOCKOUT_SEC or 0.70)
+            then
+                lastManualM1Clock = now
+                if DashState.tryStartMobileM1Hold then DashState.tryStartMobileM1Hold() end
+            end
+        end
         return
     end
 
@@ -2902,36 +3838,57 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         return
     end
 
-    -- Zero-Copy Binary Buffer String Extraction (bounds-checked)
-    local rawBuf = payload[1]
-    local attackStr
-    if type(rawBuf) == "buffer" or typeof(rawBuf) == "buffer" then
-        local bLen = buffer.len(rawBuf)
-        if bLen < 6 then return end
-        local strLen = buffer.readu32(rawBuf, 2)
-        if strLen < 20 or (6 + strLen) > bLen then return end
-        attackStr = buffer.readstring(rawBuf, 6, strLen)
-    elseif type(rawBuf) == "string" then
-        attackStr = rawBuf
-    else
-        return
-    end
-
-    if not attackStr or #attackStr < 20 then return end
-
-    -- Zero-allocation direct byte evaluation
-    local isHeavy    = (string.byte(attackStr, 5) == 49)
-    local isUltimate = (string.byte(attackStr, 6) == 49)
-    local isFeint    = (string.byte(attackStr, 20) == 49)
-
     local pktNow = os.clock()
-    if DashState and not isFeint then
-        local pktSig = tostring(attackerCharacter) .. ":" .. (isHeavy and "1" or "0") .. (isUltimate and "1" or "0")
-        if pktSig == DashState.lastPktSig and (pktNow - DashState.lastPktClk) < 0.06 then
+
+    -- Ult Safe Guard: pause dodge/counter during our own Ult or against Enemy White Ash Counter-Ult
+    if DashState and Config.UltSafeLogic then
+        if DashState.isLocalUsingUlt and DashState.isLocalUsingUlt() then
+            cancelPendingDodge()
             return
         end
-        DashState.lastPktSig = pktSig
-        DashState.lastPktClk = pktNow
+        local oppStateUlt = States and attackerCharacter.Name and States:FindFirstChild(attackerCharacter.Name)
+        local oppOccUlt = oppStateUlt and oppStateUlt:FindFirstChild("Occupied")
+        if isUltimate and (cachedOppStyleLower == "white ash" or cachedOppStyleLower == "whiteash") then
+            DashState.oppPassiveUltChar = attackerCharacter
+            DashState.oppPassiveUltUntil = pktNow + (DashState.ENEMY_PASSIVE_ULT_SEC or 7.5)
+            cancelPendingDodge()
+            stopPerfectPunchChain()
+            flashAttackTelegraph(COLOR_TELEGRAPH_HOLD, 0.90)
+            return
+        elseif not isUltimate and not isFeint and attackerCharacter == DashState.oppPassiveUltChar then
+            DashState.oppPassiveUltUntil = 0
+        end
+        if DashState.isEnemyPassiveUltActive and DashState.isEnemyPassiveUltActive(attackerCharacter, oppOccUlt) then
+            cancelPendingDodge()
+            stopPerfectPunchChain()
+            return
+        end
+    end
+
+    local shouldCounterFeint = true
+    if DashState then
+        if not isFeint then
+            local oppState = States and attackerCharacter.Name and States:FindFirstChild(attackerCharacter.Name)
+            local oppOcc = oppState and oppState:FindFirstChild("Occupied")
+            if DashState.classifyFeintTransition then
+                local feintHit, emitCounter = DashState.classifyFeintTransition(attackerCharacter, isHeavy, isUltimate, oppOcc, pktNow)
+                if feintHit then
+                    isFeint = true
+                    shouldCounterFeint = emitCounter
+                end
+            end
+        else
+            shouldCounterFeint = (pktNow - (DashState.lastFeintCounterClk or 0)) >= (DashState.FEINT_COUNTER_GAP_SEC or 0.25)
+        end
+
+        if not isFeint then
+            local pktSig = tostring(attackerCharacter) .. ":" .. (isHeavy and "1" or "0") .. (isUltimate and "1" or "0")
+            if pktSig == DashState.lastPktSig and (pktNow - DashState.lastPktClk) < 0.06 then
+                return
+            end
+            DashState.lastPktSig = pktSig
+            DashState.lastPktClk = pktNow
+        end
     end
 
     -- Ghost Style Instant Counter Pulse (only when Ghost is equipped and attack is not a feint)
@@ -2940,22 +3897,60 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         UseSpecial:Fire({ PushDirection = "Up" })
     end
 
-    -- Unified combat radius shared across Anti-Feint, Auto Counter M2, and Auto Dodge
-    local combatRange = Config.AutoDodgeDistance
+    -- Unified combat radius (+ bounded forward lunge projection only when enemy is actively rushing toward us)
+    local lungeGrace = 0
+    if oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
+        local vel = oppHrp.AssemblyLinearVelocity
+        local toMeX = myHrp.Position.X - oppHrp.Position.X
+        local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
+        local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
+        if mag >= 0.05 then
+            local approachSpd = (vel.X * toMeX + vel.Z * toMeZ) / mag
+            if approachSpd > 2.5 then
+                lungeGrace = math.clamp(approachSpd * 0.12, 0, isHeavy and 1.10 or 0.75)
+            end
+        end
+    end
+    local combatRange = Config.AutoDodgeDistance + lungeGrace
     local inCombatRange = (not Config.EnforceDistance) or (currentDistance <= combatRange)
 
-    -- Priority 1: Feint (always cancels any queued dash/dodge before checking AntiFeint counter)
+    -- Priority 1: Feint (explicit byte 20, feint state/anim, OR rapid M2->M1 / M1->M2 cancel)
     if isFeint then
-        if DashState then DashState.lastFeintClk = pktNow end
+        if DashState then
+            DashState.attackSeq = (DashState.attackSeq or 0) + 1
+            DashState.lastFeintClk = pktNow
+            DashState.lastFeintChar = attackerCharacter
+            DashState.lastAtkHeavy = nil
+            DashState.lastAtkChar = nil
+            DashState.lastAtkLanded = false
+            if shouldCounterFeint then
+                DashState.statFeints = (DashState.statFeints or 0) + 1
+            end
+        end
         cancelPendingDodge()
         flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
-        if not Config.AntiFeint then
+        if not Config.AntiFeint or not shouldCounterFeint then
             return
         end
         if inCombatRange and canCounterNow() then
+            if DashState then
+                DashState.lastFeintCounterClk = pktNow
+                DashState.statCounters = (DashState.statCounters or 0) + 1
+            end
             fireM1Punch()
         end
         return
+    end
+
+    -- Record clean non-feint attack for cross-type feint detection & sequence invalidation
+    local watchSeq = nil
+    if DashState then
+        DashState.attackSeq = (DashState.attackSeq or 0) + 1
+        watchSeq = DashState.attackSeq
+        DashState.lastAtkClk = pktNow
+        DashState.lastAtkHeavy = if isUltimate then nil else isHeavy
+        DashState.lastAtkChar = attackerCharacter
+        DashState.lastAtkLanded = false
     end
 
     local isHeavyAttack = isHeavy and not isUltimate
@@ -2963,6 +3958,7 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     -- Priority 2: Counter M2 on Non-Ultimate Heavy Startup (falls through to Auto Dodge only if busy)
     if isHeavyAttack and Config.AutoCounter and inCombatRange and canCounterNow() then
         cancelPendingDodge()
+        if DashState then DashState.statCounters = (DashState.statCounters or 0) + 1 end
         fireM1Punch()
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.42)
         return
@@ -2986,9 +3982,9 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     local effDelay = getEffectiveDelay(baseDelay, isHeavyAttack)
 
     if isHeavyAttack and Config.DetectHeldHeavy then
-        scheduleHeldHeavyWatch(effDelay, attackerCharacter, pktNow, currentDistance)
+        scheduleHeldHeavyWatch(effDelay, attackerCharacter, pktNow, currentDistance, watchSeq)
     else
-        scheduleDodge(effDelay, attackerCharacter, pktNow, currentDistance)
+        scheduleDodge(effDelay, attackerCharacter, pktNow, currentDistance, watchSeq)
     end
 end))
 end
