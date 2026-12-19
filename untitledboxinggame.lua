@@ -3,7 +3,7 @@
 -- RZO HUB - Untitled Boxing Game (UBG) [CASCADE UI LIGHT/HD EDITION]
 -- UI Framework: Cascade UI Library (White & Obsidian Black HD Theme)
 -- Systems: Packet Interception, Directional Auto-Dodge, Anti-Feint, Auto-Counter,
---          Perfect Punch (0.0-1.0ms M1 Chain), Ping-Adaptive & Style-Aware M2
+--          Perfect Punch (Combo-Synced M1 Chain), Ping-Adaptive & Style-Aware M2
 -- Features: JSON Config Auto-Save/Load, Event-Driven POV/FOV, 3D Range Ring,
 --           Modal Mouse Unlocker, Lightweight Spring/Tween Floating Toggle Pill
 -- =============================================================================
@@ -51,7 +51,8 @@ local function newCleanupScope()
         if kind == "delay" then thread = task.delay(duration, run)
         elseif kind == "defer" then thread = task.defer(run)
         else thread = task.spawn(run) end
-        if not finished then self.threads[thread] = token end
+        if finished then return nil end
+        self.threads[thread] = token
         return thread
     end
     function scope:Delay(duration, callback, ...) return self:Start("delay", duration, callback, ...) end
@@ -230,10 +231,12 @@ local ConfigRanges = {
 }
 local MAX_CONFIG_BYTES = 32768
 local configWriteBlocked = false
+local lastConfigBytes = nil
 
 -- Lifecycle & State Flags
 local isRunning = true
 local isMenuOpen = true
+local isWindowFocused = true
 local isHoldingM1 = false
 local isHoldingM2 = false
 local lastManualM1Clock = 0
@@ -284,7 +287,8 @@ local DashState = {
     m1ActiveGamepads = {},
     m1HookedButtons = setmetatable({}, { __mode = "k" }),
     -- Timing constants stored here to keep initialize() register count well below 200
-    POST_HIT_NO_DASH_SEC = 0.18,
+    DODGE_RECOVERY_WINDOW_SEC = 0.20,
+    DODGE_RETRY_INTERVAL_SEC = 0.02,
     POST_FEINT_LOCKOUT_SEC = 0.22,
     FEINT_COUNTER_GAP_SEC = 0.25,
     FEINT_M2_TO_M1_SEC = 0.55,
@@ -380,6 +384,11 @@ local function cancelPendingDodge()
 end
 Session:Add(cancelPendingDodge)
 
+local function isCombatActive()
+    return isRunning and not isMenuOpen and isWindowFocused
+        and UserInputService:GetFocusedTextBox() == nil
+end
+
 local function validateConfig(data)
     if type(data) ~= "table" then return nil, "Configuration must be a JSON object." end
     local version = data.ConfigVersion
@@ -417,11 +426,15 @@ local function validateConfig(data)
     return candidate
 end
 
-local function saveConfigToDisk()
+local function cancelPendingSave()
     if saveDebounceThread then
         Session:Cancel(saveDebounceThread)
         saveDebounceThread = nil
     end
+end
+
+local function saveConfigToDisk()
+    cancelPendingSave()
     if configWriteBlocked then return false, "Original config is protected. Repair or rename it, then Load again." end
     if type(writefile) ~= "function" or type(isfile) ~= "function" or type(readfile) ~= "function" then
         return false, "Filesystem APIs are unavailable."
@@ -434,12 +447,20 @@ local function saveConfigToDisk()
         end
         local encoded = HttpService:JSONEncode(data)
         if #encoded > MAX_CONFIG_BYTES then error("Configuration exceeds size limit.") end
+        local previous = nil
         if isfile(CONFIG_FILE) then
-            local previous = readfile(CONFIG_FILE)
-            if type(previous) ~= "string" or #previous > MAX_CONFIG_BYTES then error("Cannot safely back up previous config.") end
-            writefile(CONFIG_FILE .. ".bak", previous)
+            previous = readfile(CONFIG_FILE)
+            if type(previous) ~= "string" then error("Cannot read existing config.") end
+        end
+        if previous ~= lastConfigBytes then error("Config changed on disk. Load it again before saving.") end
+        if previous then
+            local backup = CONFIG_FILE .. ".bak"
+            writefile(backup, previous)
+            if readfile(backup) ~= previous then error("Backup verification failed. Save canceled.") end
         end
         writefile(CONFIG_FILE, encoded)
+        if readfile(CONFIG_FILE) ~= encoded then error("Saved file failed verification.") end
+        lastConfigBytes = encoded
     end)
     if not ok then
         -- A failed write may have truncated the destination. Preserve the backup.
@@ -451,10 +472,7 @@ end
 
 -- Debounced config save prevents disk I/O stutter during slider drags
 local function scheduleSaveConfig()
-    if saveDebounceThread then
-        Session:Cancel(saveDebounceThread)
-        saveDebounceThread = nil
-    end
+    cancelPendingSave()
     if not isRunning or not Config.AutoSave or configWriteBlocked then return end
     saveDebounceThread = Session:Delay(0.4, function()
         saveDebounceThread = nil
@@ -466,13 +484,17 @@ local function scheduleSaveConfig()
 end
 
 local function loadConfigFromDisk()
+    cancelPendingSave()
     if type(isfile) ~= "function" or type(readfile) ~= "function" then
         configWriteBlocked = true
         return false, "unavailable", "Filesystem APIs are unavailable."
     end
     local existsOk, exists = pcall(isfile, CONFIG_FILE)
     if not existsOk then configWriteBlocked = true; return false, "read_error", tostring(exists) end
-    if not exists then configWriteBlocked = false; return false, "missing", "No saved configuration file." end
+    if not exists then
+        lastConfigBytes, configWriteBlocked = nil, false
+        return false, "missing", "No saved configuration file."
+    end
     local readOk, raw = pcall(readfile, CONFIG_FILE)
     if not readOk or type(raw) ~= "string" or #raw > MAX_CONFIG_BYTES then
         configWriteBlocked = true
@@ -490,6 +512,7 @@ local function loadConfigFromDisk()
         return false, "invalid", invalid or "Invalid JSON. Original file is protected."
     end
     for key, value in pairs(candidate) do Config[key] = value end
+    lastConfigBytes = raw
     configWriteBlocked = false
     return true, "loaded"
 end
@@ -805,9 +828,10 @@ do
         local cam = Workspace.CurrentCamera
         if cam then
             local vp = cam.ViewportSize
+            if vp.X <= 24 or vp.Y <= 24 then return end
             WindowSize = UDim2.fromOffset(
-                math.clamp(math.floor(vp.X - 40), 420, 680),
-                math.clamp(math.floor(vp.Y - 40), 300, 460)
+                math.clamp(math.floor(vp.X - 24), 1, 680),
+                math.clamp(math.floor(vp.Y - 24), 1, 460)
             )
         end
     end)
@@ -856,6 +880,7 @@ local currentToggleKey = Enum.KeyCode[Config.MenuKey] or Enum.KeyCode.K
 local modalGui = nil
 local modalBtn = nil
 local settingMouseState = false
+local menuOwnsMouse = false
 local savedMouseIconEnabled = UserInputService.MouseIconEnabled
 local savedMouseBehavior = UserInputService.MouseBehavior
 local updateTelemetryUI = nil
@@ -893,6 +918,7 @@ end
 
 local function applyMouseUnlock()
     if not isRunning or not isMenuOpen then return end
+    menuOwnsMouse = true
     settingMouseState = true
     pcall(function()
         UserInputService.MouseIconEnabled = true
@@ -902,10 +928,14 @@ local function applyMouseUnlock()
 end
 
 local function restoreMouseState()
+    if not menuOwnsMouse then return end
+    menuOwnsMouse = false
     settingMouseState = true
     pcall(function()
-        UserInputService.MouseIconEnabled = savedMouseIconEnabled
-        UserInputService.MouseBehavior = savedMouseBehavior
+        if UserInputService.MouseIconEnabled then UserInputService.MouseIconEnabled = savedMouseIconEnabled end
+        if UserInputService.MouseBehavior == Enum.MouseBehavior.Default then
+            UserInputService.MouseBehavior = savedMouseBehavior
+        end
     end)
     settingMouseState = false
 end
@@ -932,6 +962,7 @@ local function setMenuOpenState(open)
     if open then
         isHoldingM1 = false
         punchLoopGeneration = punchLoopGeneration + 1
+        if DashState and DashState.pauseCombat then DashState.pauseCombat() end
         applyMouseUnlock()
         Session:Defer(applyMouseUnlock)
         if updateTelemetryUI then
@@ -939,9 +970,6 @@ local function setMenuOpenState(open)
         end
     elseif wasOpen then
         restoreMouseState()
-        Session:Defer(function()
-            if not isMenuOpen then restoreMouseState() end
-        end)
     end
 end
 
@@ -1069,7 +1097,7 @@ do
     scaleObj.Scale = 1
     scaleObj.Parent = btn
 
-    local dragging, moved, dragStart, startPos = false, false, nil, nil
+    local pressInput, moved, dragStart, startPos = nil, false, nil, nil
     local hoverTween = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 
     local function isPress(input)
@@ -1105,38 +1133,50 @@ do
         playTween(scaleObj, hoverTween, { Scale = 1.0 })
     end))
     trackConn(nil, btn.InputBegan:Connect(function(input)
-        if isPress(input) then
-            dragging, moved = true, false
+        if isPress(input) and not pressInput then
+            pressInput, moved = input, false
             dragStart, startPos = input.Position, btn.Position
             playTween(scaleObj, hoverTween, { Scale = 0.92 })
         end
     end))
+    local function fitButton(position)
+        local bounds = floatingGui.AbsoluteSize
+        if bounds.X < 1 or bounds.Y < 1 then return end
+        local x = bounds.X * position.X.Scale + position.X.Offset
+        local y = bounds.Y * position.Y.Scale + position.Y.Offset
+        btn.Position = UDim2.fromOffset(
+            math.clamp(math.round(x), 6, math.max(6, bounds.X - btn.AbsoluteSize.X - 6)),
+            math.clamp(math.round(y), 6, math.max(6, bounds.Y - btn.AbsoluteSize.Y - 6))
+        )
+    end
+    local function cancelPress()
+        if not pressInput then return end
+        pressInput = nil
+        playTween(scaleObj, hoverTween, { Scale = 1.0 })
+    end
+    trackConn(nil, floatingGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+        cancelPress()
+        fitButton(btn.Position)
+    end))
+    trackConn(nil, UserInputService.WindowFocusReleased:Connect(cancelPress))
     trackConn(nil, UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        if pressInput and (input == pressInput or (pressInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseMovement)) then
             local d = input.Position - dragStart
             if d.Magnitude > 7 then moved = true end
             if moved then
                 local nx = startPos.X.Offset + d.X
                 local ny = startPos.Y.Offset + d.Y
-                local cam = Workspace.CurrentCamera
-                if cam and cam.ViewportSize then
-                    local vp = cam.ViewportSize
-                    local absX = startPos.X.Scale * vp.X + nx
-                    local absY = startPos.Y.Scale * vp.Y + ny
-                    absX = math.clamp(absX, 6, math.max(6, vp.X - 54))
-                    absY = math.clamp(absY, 6, math.max(6, vp.Y - 54))
-                    btn.Position = UDim2.fromOffset(math.floor(absX + 0.5), math.floor(absY + 0.5))
-                else
-                    btn.Position = UDim2.new(startPos.X.Scale, nx, startPos.Y.Scale, ny)
-                end
+                fitButton(UDim2.new(startPos.X.Scale, nx, startPos.Y.Scale, ny))
             end
         end
     end))
-    trackConn(nil, btn.InputEnded:Connect(function(input)
-        if isPress(input) and dragging then
-            dragging = false
-            playTween(scaleObj, hoverTween, { Scale = 1.0 })
-            if not moved then
+    trackConn(nil, UserInputService.InputEnded:Connect(function(input)
+        if pressInput and (input == pressInput or (pressInput.UserInputType == Enum.UserInputType.MouseButton1
+            and input.UserInputType == Enum.UserInputType.MouseButton1)) then
+            cancelPress()
+            if not moved and input.UserInputState ~= Enum.UserInputState.Cancel
+                and (input.Position - dragStart).Magnitude <= 7 then
                 playRipple()
                 pcall(function() Window.Minimized = not Window.Minimized end)
                 syncMenuOpenFromWindow()
@@ -1194,29 +1234,43 @@ Session:Add(function()
 end)
 
 local function installMoveVectorHook()
-    if Controls or not PlayerScripts then return end
+    if not Session.active or Controls or not PlayerScripts then return end
+    local pmScript = PlayerScripts:FindFirstChild("PlayerModule")
+    if not pmScript then
+        if not Connections.PlayerModuleAdded then
+            trackConn("PlayerModuleAdded", PlayerScripts.ChildAdded:Connect(function(child)
+                if child.Name == "PlayerModule" then Session:Spawn(installMoveVectorHook) end
+            end))
+        end
+        return
+    end
     pcall(function()
-        local pmScript = PlayerScripts:WaitForChild("PlayerModule", 5)
-        if pmScript then
-            local pm = require(pmScript)
-            Controls = pm and pm:GetControls()
-            if Controls and Controls.GetMoveVector then
-                rawGetMoveVector = Controls.GetMoveVector
-                ownedGetMoveVector = function(self)
-                    if activeSpoofVector then
-                        if activeSpoofVector == "Right" then return VEC_RIGHT end
-                        if activeSpoofVector == "Left" then return VEC_LEFT end
-                        if activeSpoofVector == "Forward" then return VEC_FORWARD end
-                        if activeSpoofVector == "Backward" then return VEC_BACKWARD end
-                    end
-                    return rawGetMoveVector(self)
+        local pm = require(pmScript)
+        if not Session.active or Controls then return end
+        local controls = pm and pm:GetControls()
+        if not Session.active or Controls then return end
+        if controls and type(controls.GetMoveVector) == "function" then
+            Controls = controls
+            rawGetMoveVector = controls.GetMoveVector
+            ownedGetMoveVector = function(self)
+                if activeSpoofVector then
+                    if activeSpoofVector == "Right" then return VEC_RIGHT end
+                    if activeSpoofVector == "Left" then return VEC_LEFT end
+                    if activeSpoofVector == "Forward" then return VEC_FORWARD end
+                    if activeSpoofVector == "Backward" then return VEC_BACKWARD end
                 end
-                Controls.GetMoveVector = ownedGetMoveVector
+                return rawGetMoveVector(self)
+            end
+            Controls.GetMoveVector = ownedGetMoveVector
+            if Connections.PlayerModuleAdded then
+                Connections.PlayerModuleAdded:Disconnect()
+                Connections.PlayerModuleAdded = nil
             end
         end
     end)
 end
 installMoveVectorHook()
+if not Session.active then return false end
 
 -- =============================================================================
 -- SMART COMBAT CACHING & HELPERS
@@ -1362,7 +1416,7 @@ local function isCharacterBusy()
 end
 
 local function canCounterNow()
-    if not isRunning or isCharacterBusy() then return false end
+    if not isCombatActive() or isCharacterBusy() then return false end
     if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then return false end
     local now = os.clock()
     local m1Lock = (DashState and DashState.LOCAL_M1_LOCKOUT_SEC) or 0.22
@@ -1390,6 +1444,7 @@ local function fireM1Punch()
 end
 
 local function canExecuteDodge()
+    if not isCombatActive() then return false end
     if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then
         return false
     end
@@ -1432,6 +1487,16 @@ local function stopPerfectPunchChain()
         DashState.m1HeldGamepad = nil
         if DashState.cancelM1HoldArm then DashState.cancelM1HoldArm() end
     end
+end
+
+function DashState.pauseCombat()
+    cancelPendingDodge()
+    stopPerfectPunchChain()
+    isHoldingM2 = false
+    activeSpoofVector = nil
+    DashState.m1HeavyTouch = nil
+    table.clear(DashState.m1ActiveTouches)
+    table.clear(DashState.m1ActiveGamepads)
 end
 
 function DashState.isM1HoldDead()
@@ -1480,7 +1545,7 @@ local function canPerfectPunchNow()
         stopPerfectPunchChain()
         return false
     end
-    if not isRunning or not Config.PerfectPunch or not isHoldingM1 or isMenuOpen then
+    if not isCombatActive() or not Config.PerfectPunch or not isHoldingM1 then
         return false
     end
     if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then
@@ -1734,12 +1799,18 @@ local function clearSpoofIfMatch(token)
 end
 
 local function executeSlipDash(targetDirection)
-    if not TryDash then return end
+    if not TryDash or not isCombatActive() then return false end
     spoofToken = spoofToken + 1
     local token = spoofToken
     activeSpoofVector = targetDirection
-    pcall(function() TryDash:Fire() end)
+    local ok, failure = pcall(function() TryDash:Fire() end)
+    if not ok then
+        clearSpoofIfMatch(token)
+        warn("[RZO HUB] Dash dispatch failed:", failure)
+        return false
+    end
     Session:Delay(0.05, clearSpoofIfMatch, token)
+    return true
 end
 
 resetMatchVisuals = function()
@@ -1899,8 +1970,9 @@ function DashState.bindCharHealth(char)
     if not hum then return end
     DashState.lastHealth = tonumber(hum.Health)
     if hum.HealthChanged then
-        DashState.healthConn = hum.HealthChanged:Connect(function(newHealth)
-            if not isRunning then return end
+        local conn
+        conn = hum.HealthChanged:Connect(function(newHealth)
+            if not isRunning or myChar ~= char or DashState.healthConn ~= conn then return end
             local num = tonumber(newHealth)
             if not num then return end
             local prev = DashState.lastHealth
@@ -1909,6 +1981,7 @@ function DashState.bindCharHealth(char)
                 DashState.onLocalHit()
             end
         end)
+        DashState.healthConn = conn
     end
 end
 DashState.bindCharHealth(myChar)
@@ -1928,7 +2001,7 @@ local function performDirectionalDodge(opponentCharacter)
         end
     end
 
-    executeSlipDash(slipDir)
+    return executeSlipDash(slipDir)
 end
 
 -- Property Lock Helper (auto-cleans when instance is destroyed)
@@ -1977,6 +2050,7 @@ local AbilityState = {
     refillThread = nil,
     selfWrite = false,
     lastVal = nil,
+    maxCap = nil,
     lastRefillClk = 0,
     bounceCount = 0,
     AFTER_USE_SEC = 0.40,
@@ -1990,8 +2064,11 @@ local function getAbilityMaxCap(inst)
     if maxVal and maxVal > 0 then
         return maxVal
     end
+    if AbilityState.watchInst == inst and AbilityState.maxCap then
+        return AbilityState.maxCap
+    end
     local cur = inst and tonumber(inst.Value)
-    if cur and cur > 0 and cur <= 1.05 and (AbilityState.lastVal == nil or AbilityState.lastVal <= 1.05) then
+    if cur and cur > 0 and cur <= 1.05 then
         return 1.0
     end
     return 100
@@ -2017,6 +2094,7 @@ local function cleanupAbilityWatcher()
     AbilityState.watchInst = nil
     AbilityState.selfWrite = false
     AbilityState.lastVal = nil
+    AbilityState.maxCap = nil
     AbilityState.bounceCount = 0
 end
 
@@ -2068,6 +2146,7 @@ local function syncAbilityWatcher(abilityObj)
 
     cleanupAbilityWatcher()
     AbilityState.watchInst = abilityObj
+    AbilityState.maxCap = cap
     AbilityState.lastVal = tonumber(abilityObj.Value) or cap
 
     if AbilityState.lastVal < cap then
@@ -2119,66 +2198,67 @@ end
 Session:Add(cleanupAbilityWatcher)
 local settingFOV = false
 local settingZoom = false
-local originalCameraSettings = setmetatable({}, {__mode = "k"})
+local originalFOV, appliedFOV = nil, nil
 local originalZoomDistance = LocalPlayer.CameraMaxZoomDistance
 local lastAppliedZoom = nil
 
-local function bindCameraSignals(cam)
-    if Connections.FOVLock then
-        Connections.FOVLock:Disconnect()
-        Connections.FOVLock = nil
+local function releaseFOV()
+    local original, applied = originalFOV, appliedFOV
+    originalFOV, appliedFOV = nil, nil
+    if CurrentCamera and applied ~= nil and CurrentCamera.FieldOfView == applied then
+        settingFOV = true
+        local ok, err = pcall(function() CurrentCamera.FieldOfView = original end)
+        settingFOV = false
+        if not ok then warn("[RZO HUB] Cannot restore FOV:", err) end
     end
-    if not cam then return end
-    if not originalCameraSettings[cam] then
-        originalCameraSettings[cam] = {original = cam.FieldOfView}
-    end
-    trackConn("FOVLock", cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
-        if not isRunning or settingFOV or not Config.EnableFOV then return end
-        if cam.FieldOfView ~= Config.FieldOfView then
-            settingFOV = true
-            cam.FieldOfView = Config.FieldOfView
-            originalCameraSettings[cam].applied = Config.FieldOfView
-            settingFOV = false
-        end
-    end))
+end
+
+local function updateFOV()
+    if not isRunning or settingFOV or not CurrentCamera then return end
+    if not Config.EnableFOV then releaseFOV(); return end
+    local current = CurrentCamera.FieldOfView
+    if current == Config.FieldOfView then return end
+    if current ~= appliedFOV then originalFOV = current end
+    settingFOV = true
+    local ok, err = pcall(function() CurrentCamera.FieldOfView = Config.FieldOfView end)
+    settingFOV = false
+    if ok then appliedFOV = CurrentCamera.FieldOfView else warn("[RZO HUB] Cannot set FOV:", err) end
+end
+
+local function updateZoom()
+    if not isRunning or settingZoom then return end
+    local current = LocalPlayer.CameraMaxZoomDistance
+    local desired = math.max(Config.CameraDistance, LocalPlayer.CameraMinZoomDistance)
+    if current == desired then return end
+    if current ~= lastAppliedZoom then originalZoomDistance = current end
+    settingZoom = true
+    local ok, err = pcall(function() LocalPlayer.CameraMaxZoomDistance = desired end)
+    settingZoom = false
+    if ok then lastAppliedZoom = LocalPlayer.CameraMaxZoomDistance else warn("[RZO HUB] Cannot set zoom:", err) end
 end
 
 local function applyCameraSettings()
-    pcall(function()
-        CurrentCamera = Workspace.CurrentCamera
-        if CurrentCamera then
-            bindCameraSignals(CurrentCamera)
-            if Config.EnableFOV and CurrentCamera.FieldOfView ~= Config.FieldOfView then
-                settingFOV = true
-                CurrentCamera.FieldOfView = Config.FieldOfView
-                originalCameraSettings[CurrentCamera].applied = Config.FieldOfView
-                settingFOV = false
-            elseif not Config.EnableFOV and originalCameraSettings[CurrentCamera].applied ~= nil then
-                settingFOV = true
-                CurrentCamera.FieldOfView = originalCameraSettings[CurrentCamera].original
-                originalCameraSettings[CurrentCamera].applied = nil
-                settingFOV = false
-            end
+    if not isRunning then return end
+    local cam = Workspace.CurrentCamera
+    if cam ~= CurrentCamera then
+        if Connections.FOVLock then
+            Connections.FOVLock:Disconnect()
+            Connections.FOVLock = nil
         end
-        if LocalPlayer and LocalPlayer.CameraMaxZoomDistance ~= Config.CameraDistance then
-            settingZoom = true
-            LocalPlayer.CameraMaxZoomDistance = Config.CameraDistance
-            lastAppliedZoom = Config.CameraDistance
-            settingZoom = false
-        end
-    end)
+        releaseFOV()
+        CurrentCamera = cam
+    end
+    if cam and not Connections.FOVLock then
+        trackConn("FOVLock", cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
+            if cam == Workspace.CurrentCamera then updateFOV() end
+        end))
+    end
+    updateFOV()
+    updateZoom()
 end
 
 local function restoreCameraSettings()
-    settingFOV = true
-    for cam, settings in pairs(originalCameraSettings) do
-        pcall(function()
-            if settings.applied ~= nil and cam.FieldOfView == settings.applied then
-                cam.FieldOfView = settings.original
-            end
-        end)
-    end
-    settingFOV = false
+    releaseFOV()
     settingZoom = true
     pcall(function()
         if lastAppliedZoom ~= nil and LocalPlayer.CameraMaxZoomDistance == lastAppliedZoom then
@@ -2189,20 +2269,9 @@ local function restoreCameraSettings()
 end
 
 Session:Add(restoreCameraSettings)
-trackConn("CameraChanged", Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-    CurrentCamera = Workspace.CurrentCamera
-    applyCameraSettings()
-end))
-
-trackConn("ZoomLock", LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(function()
-    if not isRunning or settingZoom then return end
-    if LocalPlayer.CameraMaxZoomDistance ~= Config.CameraDistance then
-        settingZoom = true
-        LocalPlayer.CameraMaxZoomDistance = Config.CameraDistance
-        lastAppliedZoom = Config.CameraDistance
-        settingZoom = false
-    end
-end))
+trackConn("CameraChanged", Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(applyCameraSettings))
+trackConn("ZoomLock", LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(updateZoom))
+trackConn("ZoomMinimum", LocalPlayer:GetPropertyChangedSignal("CameraMinZoomDistance"):Connect(updateZoom))
 
 applyCameraSettings()
 
@@ -2495,7 +2564,7 @@ addSlider(DelaysForm, "M1 Dodge Delay", "Light attack dodge compensation (second
 addSlider(DelaysForm, "M2 Dodge Delay", "Base heavy attack windup delay (seconds).", 0.10, 1.00, 0.01, "%.2fs", "M2Delay")
 addSlider(DelaysForm, "Held Heavy Release", "Delay after charged M2 (Slugger) release (seconds).", 0.04, 0.40, 0.01, "%.2fs", "HeavyReleaseDelay")
 addSlider(DelaysForm, "Ultimate Dodge Delay", "Ultimate startup dodge delay (seconds).", 0.05, 0.60, 0.01, "%.2fs", "UltDelay")
-addSlider(DelaysForm, "Spam M1 Delay", "Interval between spammed M1 punches (0.0 - 1.0 ms).", 0.0, 1.0, 0.1, "%.1fms", "PerfectPunchDelayMs")
+addSlider(DelaysForm, "M1 Recovery Delay", "Minimum gap for recovery-triggered M1 attempts (0.0 - 1.0 ms).", 0.0, 1.0, 0.1, "%.1fms", "PerfectPunchDelayMs")
 
 local PresetsForm = TimingTab:PageSection({
     Title = "Combat Presets",
@@ -2564,26 +2633,8 @@ local CameraForm = VisualsTab:PageSection({
 addToggle(CameraForm, "Lock Field of View", "Prevents game dashes/ults from resetting your camera FOV.", "EnableFOV", function()
     applyCameraSettings()
 end)
-addSlider(CameraForm, "Field of View", "Camera viewing angle (30 - 120).", 30, 120, 1, "%.0f", "FieldOfView", function(v)
-    if Config.EnableFOV then
-        local cam = Workspace.CurrentCamera
-        if cam then
-            CurrentCamera = cam
-            settingFOV = true
-            cam.FieldOfView = v
-            if originalCameraSettings[cam] then originalCameraSettings[cam].applied = v end
-            settingFOV = false
-        end
-    end
-end)
-addSlider(CameraForm, "Camera Zoom Distance", "Max camera zoom distance (10 - 120 studs).", 10, 120, 1, "%.0f", "CameraDistance", function(v)
-    if LocalPlayer then
-        settingZoom = true
-        LocalPlayer.CameraMaxZoomDistance = v
-        lastAppliedZoom = v
-        settingZoom = false
-    end
-end)
+addSlider(CameraForm, "Field of View", "Camera viewing angle (30 - 120).", 30, 120, 1, "%.0f", "FieldOfView", applyCameraSettings)
+addSlider(CameraForm, "Camera Zoom Distance", "Max camera zoom distance (10 - 120 studs).", 10, 120, 1, "%.0f", "CameraDistance", updateZoom)
 end
 
 -- =============================================================================
@@ -2688,6 +2739,9 @@ end)
 
 local HotkeyRow = LifecycleForm:Row()
 HotkeyRow:Left():TitleStack({ Title = "Menu Toggle Key", Subtitle = "Press to show or hide the UI (default K)." })
+local pendingMenuKey = nil
+trackConn(nil, UserInputService.WindowFocusReleased:Connect(function() pendingMenuKey = nil end))
+trackConn(nil, UserInputService.TextBoxFocused:Connect(function() pendingMenuKey = nil end))
 local menuKeyCtrl = HotkeyRow:Right():KeybindField({
     Value = currentToggleKey,
     ValueChanged = function(_, newKey)
@@ -2699,12 +2753,16 @@ local menuKeyCtrl = HotkeyRow:Right():KeybindField({
             if Config.AutoSave then scheduleSaveConfig() end
         end
     end,
-    BindPressed = function(_, _, inputComplete, gp)
+    BindPressed = function(_, key, inputComplete, gp)
         if not isRunning then return end
-        if not inputComplete then return end
-        local typing = false
-        pcall(function() typing = UserInputService:GetFocusedTextBox() ~= nil end)
-        if gp and typing then return end
+        local available = not gp and UserInputService:GetFocusedTextBox() == nil
+        if not inputComplete then
+            pendingMenuKey = available and key or nil
+            return
+        end
+        local pressed = pendingMenuKey
+        pendingMenuKey = nil
+        if not available or pressed ~= key then return end
         pcall(function() Window.Minimized = not Window.Minimized end)
         syncMenuOpenFromWindow()
     end,
@@ -2794,6 +2852,7 @@ local function bindPlayerState(stateFolder)
             clearPropertyLocks()
             cachedReverseInputs = false
             cachedStunnedObj, cachedRagdollObj, cachedDashingObj, cachedAttackingObj, cachedBlockingObj = nil, nil, nil, nil, nil
+            if DashState then DashState.hitstunObj = nil end
             if folder then
                 local reverse = folder:FindFirstChild("ReverseInputs")
                 if reverse then
@@ -2872,6 +2931,9 @@ local function bindPlayerState(stateFolder)
                     end)
                 end
             end
+            local abilityObj = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
+                or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+            syncAbilityWatcher(Config.InfiniteAbility and abilityObj or nil)
             refreshOpponentCache()
         end
         if folder then
@@ -2888,10 +2950,9 @@ local function bindPlayerState(stateFolder)
         local function reconcileValues()
             cleanupAbilityWatcher()
             cachedStaminaObj, cachedBlockObj = nil, nil
-            if not folder then return end
-            cachedStaminaObj = findFirstChildByNames(folder, {"Stamina", "CurrentStamina", "Energy"})
-            cachedBlockObj = findFirstChildByNames(folder, {"BlockHealth", "Guard", "Block", "Shield"})
-            local abilObj = folder:FindFirstChild("AbilityEnergy") or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+            cachedStaminaObj = folder and findFirstChildByNames(folder, {"Stamina", "CurrentStamina", "Energy"})
+            cachedBlockObj = folder and findFirstChildByNames(folder, {"BlockHealth", "Guard", "Block", "Shield"})
+            local abilObj = (folder and folder:FindFirstChild("AbilityEnergy")) or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
             syncAbilityWatcher(Config.InfiniteAbility and abilObj or nil)
         end
         if folder then
@@ -2962,7 +3023,7 @@ trackConn("CharAdded", LocalPlayer.CharacterAdded:Connect(function(char)
     if DashState and DashState.reset then
         DashState.reset()
     end
-    myChar = char
+    myChar, myHrp = char, nil
     local root = char:WaitForChild("HumanoidRootPart", 5)
     if not isRunning or LocalPlayer.Character ~= char then return end
     myHrp = root
@@ -3075,7 +3136,7 @@ do
     end
 
     local function activateM1HoldNow(touchObj, gpObj, mouseHold)
-        if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+        if not isCombatActive() or not Config.PerfectPunch then return end
         local now = os.clock()
         if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
         DashState.m1MouseHeld = (mouseHold == true)
@@ -3095,7 +3156,7 @@ do
     end
 
     local function armHoldToSpam(touchObj, gpObj, waitSec, mouseHold)
-        if not isRunning or not Config.PerfectPunch or isMenuOpen or isHoldingM1 then return end
+        if not isCombatActive() or not Config.PerfectPunch or isHoldingM1 then return end
         local now = os.clock()
         if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
         local delaySec = tonumber(waitSec) or DashState.HOLD_TO_SPAM_SEC
@@ -3107,7 +3168,7 @@ do
         local armGen = DashState.m1HoldArmGen
         DashState.m1HoldArmThread = Session:Delay(delaySec, function()
             DashState.m1HoldArmThread = nil
-            if armGen ~= DashState.m1HoldArmGen or not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+            if armGen ~= DashState.m1HoldArmGen or not isCombatActive() or not Config.PerfectPunch then return end
             if touchObj and not DashState.m1ActiveTouches[touchObj] then return end
             if mouseHold then
                 local okDown, down = pcall(function()
@@ -3120,7 +3181,7 @@ do
     end
 
     function DashState.tryStartMobileM1Hold(explicitTouch)
-        if not isRunning or not Config.PerfectPunch or isMenuOpen or isHoldingM1 then return end
+        if not isCombatActive() or not Config.PerfectPunch or isHoldingM1 then return end
         local now = os.clock()
         if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
         if explicitTouch and DashState.m1ActiveTouches[explicitTouch] then
@@ -3175,7 +3236,7 @@ do
         end
         DashState.m1HookedButtons[btn] = true
         trackConn(nil, btn.InputBegan:Connect(function(input)
-            if not isRunning or isMenuOpen then return end
+            if not isCombatActive() then return end
             local ut = input and input.UserInputType
             if ut ~= Enum.UserInputType.Touch and ut ~= Enum.UserInputType.MouseButton1 then return end
             local now = os.clock()
@@ -3234,7 +3295,7 @@ do
     end
 
     trackConn("PerfectPunchBegan", UserInputService.InputBegan:Connect(function(input, gp)
-        if not isRunning then return end
+        if not isCombatActive() then return end
         local now = os.clock()
         if input.UserInputType == Enum.UserInputType.Touch then
             if isMenuOpen then return end
@@ -3303,12 +3364,11 @@ do
     end
 
     trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
-        table.clear(DashState.m1ActiveTouches)
-        table.clear(DashState.m1ActiveGamepads)
-        DashState.m1HeavyTouch = nil
-        isHoldingM2 = false
-        stopPerfectPunchChain()
+        isWindowFocused = false
+        DashState.pauseCombat()
     end))
+    trackConn("CombatFocus", UserInputService.WindowFocused:Connect(function() isWindowFocused = true end))
+    trackConn("CombatTyping", UserInputService.TextBoxFocused:Connect(DashState.pauseCombat))
 end
 
 local MAX_FEATURE_RANGE = 15.0
@@ -3480,33 +3540,25 @@ local function isOpponentInterrupted(oppOccupied)
     return false
 end
 
-local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq)
-    activeDodgeThread = nil
+local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq, retryUntil)
     if token ~= dodgeGeneration then return end
+    activeDodgeThread = nil
     if DashState and token == DashState.lastDispatchedToken then return end
     if DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq then return end
-    if not isRunning or not Config.AutoDodge then return end
+    if not isCombatActive() or not Config.AutoDodge then return end
     if DashState and DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
     if not cachedOpponent or cachedOpponent ~= attackerCharacter or not cachedOpponent.Parent then return end
     if DashState and type(scheduledAt) == "number" and (scheduledAt <= DashState.lastFeintClk or scheduledAt < DashState.lastHitClk) then
         return
     end
     local nowClk = os.clock()
+    local retryDeadline = retryUntil or (nowClk + DashState.DODGE_RECOVERY_WINDOW_SEC)
+    if nowClk > retryDeadline then return end
     if DashState and DashState.lastFeintChar == attackerCharacter and DashState.lastFeintClk > 0
         and (nowClk - DashState.lastFeintClk) < DashState.POST_FEINT_LOCKOUT_SEC
     then
         return
     end
-    if DashState and DashState.lastHitClk > 0 and (nowClk - DashState.lastHitClk) < DashState.POST_HIT_NO_DASH_SEC then
-        return
-    end
-    if cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true then return end
-    if DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true then return end
-    if cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true then return end
-    if cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true then return end
-    local dashCooldown = (DashState and DashState.DASH_COOLDOWN_SEC) or 0.24
-    if DashState and (nowClk - DashState.lastDashClk) < dashCooldown then return end
-
     if States and attackerCharacter.Name then
         local oppState = States:FindFirstChild(attackerCharacter.Name)
         local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
@@ -3586,21 +3638,34 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     if Config.EnforceDistance and nowDist > Config.AutoDodgeDistance then
         return
     end
-    if not canExecuteDodge() then return end
+    local coolingDown = DashState and (nowClk - DashState.lastDashClk) < DashState.DASH_COOLDOWN_SEC
+    if coolingDown or not canExecuteDodge() then
+        -- Keep the same attack and deadline while a temporary local state clears.
+        if nowClk < retryDeadline then
+            local retryDelay = math.min(DashState.DODGE_RETRY_INTERVAL_SEC, retryDeadline - nowClk)
+            activeDodgeThread = Session:Delay(retryDelay, executeScheduledDodge,
+                token, attackerCharacter, scheduledAt, startDist, watchSeq, retryDeadline)
+        end
+        return
+    end
 
     dodgeGeneration = dodgeGeneration + 1
     if DashState then
         DashState.lastDispatchedToken = token
+    end
+    if performDirectionalDodge(attackerCharacter) and DashState then
         DashState.lastDashClk = nowClk
         DashState.statDodges = (DashState.statDodges or 0) + 1
     end
-    performDirectionalDodge(attackerCharacter)
 end
 
 local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
     cancelPendingDodge()
     local token = dodgeGeneration
-    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge, token, attackerCharacter, scheduledAt or os.clock(), startDist, watchSeq)
+    local now = os.clock()
+    local retryUntil = now + delaySec + DashState.DODGE_RECOVERY_WINDOW_SEC
+    activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge,
+        token, attackerCharacter, scheduledAt or now, startDist, watchSeq, retryUntil)
 end
 
 local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
@@ -3645,10 +3710,9 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 return
             end
             if (DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq)
+                or not Config.AutoDodge or not isCombatActive()
                 or (DashState and DashState.isUltSuppressed and DashState.isUltSuppressed())
                 or (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
-                or (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
-                or (DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true)
                 or not attackerCharacter.Parent
                 or isOpponentInterrupted(oppOccupied)
             then
@@ -3709,7 +3773,8 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
+                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq,
+                        startTime + normalDelaySec + DashState.DODGE_RECOVERY_WINDOW_SEC)
                     return
                 end
             end
@@ -3730,14 +3795,16 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
 
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
-        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge, token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
+        activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge,
+            token, attackerCharacter, watchScheduledAt, startDist, watchSeq,
+            os.clock() + releaseWait + DashState.DODGE_RECOVERY_WINDOW_SEC)
     end)
 end
 
 local function bindAttackListener()
     if TryPunch and TryPunch.Event then
         trackConn("MobileTryPunch", TryPunch.Event:Connect(function()
-            if not isRunning or not Config.PerfectPunch or isMenuOpen then return end
+            if not isCombatActive() or not Config.PerfectPunch then return end
             local now = os.clock()
             if DashState and (now - DashState.m1LastScriptPunchClk) < 0.06 then return end
             lastManualM1Clock = now
@@ -3750,7 +3817,7 @@ local function bindAttackListener()
     end
     if not ReplicateTryAttack then return end
 trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(payload)
-    if not isRunning then return end
+    if not isCombatActive() then return end
     if type(payload) ~= "table" then return end
 
     local attackerCharacter = payload[2]
@@ -3973,8 +4040,8 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
-    -- Priority 3: Auto Dodge Gate (matched to unified floor circle radius + Stamina/Stun/Dash Guard)
-    if not Config.AutoDodge or not inCombatRange or not canExecuteDodge() then
+    -- Readiness is checked at dispatch so recovery does not discard a new attack.
+    if not Config.AutoDodge or not inCombatRange then
         return
     end
 
@@ -4019,6 +4086,7 @@ end
 -- =============================================================================
 -- UNLOAD & CLEANUP HANDLER
 -- =============================================================================
+if not Session.active then return false end
 ENV.UNLOAD_RZOUBG = function()
     if not isRunning then return end
     isRunning = false
