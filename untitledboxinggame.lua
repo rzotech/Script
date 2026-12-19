@@ -410,6 +410,11 @@ local DashState = {
     lastAtkHeavy = nil,
     lastAtkChar = nil,
     lastAtkLanded = false,
+    oppAttackDroppedClk = 0,
+    feintCounterThread = nil,
+    feintCounterGen = 0,
+    oppMonitorScope = nil,
+    oppMonitorChar = nil,
     -- Local hitstun / health drop tracking
     hitstunObj = nil,
     localStunActive = false,
@@ -443,10 +448,13 @@ local DashState = {
     -- Timing constants stored here to keep initialize() register count well below 200
     DODGE_RECOVERY_WINDOW_SEC = 0.20,
     DODGE_RETRY_INTERVAL_SEC = 0.02,
-    POST_FEINT_LOCKOUT_SEC = 0.22,
+    POST_FEINT_LOCKOUT_SEC = 0.34,
     FEINT_COUNTER_GAP_SEC = 0.25,
-    FEINT_M2_TO_M1_SEC = 0.55,
-    FEINT_M1_TO_M2_SEC = 0.34,
+    FEINT_COUNTER_RETRY_WINDOW_SEC = 0.24,
+    FEINT_COUNTER_RETRY_INTERVAL_SEC = 0.02,
+    FEINT_M1_LOCKOUT_SEC = 0.10,
+    FEINT_M2_TO_M1_SEC = 0.65,
+    FEINT_M1_TO_M2_SEC = 0.42,
     DASH_COOLDOWN_SEC = 0.24,
     MAX_HELD_HEAVY_SEC = 2.0,
     ENEMY_PASSIVE_ULT_SEC = 7.5,
@@ -461,6 +469,15 @@ local DashState = {
     MIN_M2_EFFECTIVE_DELAY = 0.20,
 }
 Session:Add(function()
+    if DashState.feintCounterThread then
+        Session:Cancel(DashState.feintCounterThread)
+        DashState.feintCounterThread = nil
+    end
+    if DashState.oppMonitorScope then
+        pcall(function() DashState.oppMonitorScope:Destroy() end)
+        DashState.oppMonitorScope = nil
+        DashState.oppMonitorChar = nil
+    end
     if DashState.healthConn then
         pcall(function() DashState.healthConn:Disconnect() end)
         DashState.healthConn = nil
@@ -1710,6 +1727,7 @@ end
 
 function DashState.pauseCombat()
     cancelPendingDodge()
+    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
     stopPerfectPunchChain()
     isHoldingM2 = false
     activeSpoofVector = nil
@@ -1858,6 +1876,7 @@ local function refreshOpponentCache()
     if locked and not locked.Parent then locked = nil end
     if locked ~= cachedOpponent then
         cancelPendingDodge()
+        if DashState and DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
         stopPerfectPunchChain()
         activeSpoofVector = nil
         cachedOppStyleLower = ""
@@ -1870,11 +1889,13 @@ local function refreshOpponentCache()
             cachedOppHrp = locked:FindFirstChild("HumanoidRootPart")
         end
         syncOpponentStyle()
+        if DashState and DashState.bindOpponentMonitor then DashState.bindOpponentMonitor(locked) end
     else
         cachedOpponent = nil
         cachedOppName = ""
         cachedOppHrp = nil
         cachedOppStyleLower = ""
+        if DashState and DashState.bindOpponentMonitor then DashState.bindOpponentMonitor(nil) end
     end
 end
 
@@ -2057,6 +2078,8 @@ function DashState.detectAttackHand(oppChar): string?
 end
 
 function DashState.reset()
+    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
+    if DashState.bindOpponentMonitor then DashState.bindOpponentMonitor(nil) end
     DashState.lastDashClk = 0
     DashState.lastHitClk = 0
     DashState.lastFeintClk = 0
@@ -2065,11 +2088,12 @@ function DashState.reset()
     DashState.lastDispatchedToken = -1
     DashState.lastPktSig = ""
     DashState.lastPktClk = 0
-    DashState.attackSeq = DashState.attackSeq + 1
+    DashState.attackSeq = (DashState.attackSeq or 0) + 1
     DashState.lastAtkClk = 0
     DashState.lastAtkHeavy = nil
     DashState.lastAtkChar = nil
     DashState.lastAtkLanded = false
+    DashState.oppAttackDroppedClk = 0
     DashState.hitstunObj = nil
     DashState.localStunActive = false
     DashState.oppPassiveUltChar = nil
@@ -2156,8 +2180,10 @@ end
 function DashState.onLocalHit()
     DashState.lastHitClk = os.clock()
     DashState.lastAtkLanded = true
-    DashState.attackSeq = DashState.attackSeq + 1
+    DashState.oppAttackDroppedClk = 0
+    DashState.attackSeq = (DashState.attackSeq or 0) + 1
     cancelPendingDodge()
+    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
 end
 
 function DashState.onLocalStun()
@@ -3640,6 +3666,28 @@ end
 
 local MAX_FEATURE_RANGE = 15.0
 
+local FEINT_FLAG_NAMES = { "Feint", "Feinting", "IsFeinting", "FeintActive", "DidFeint" }
+local FEINT_FLAG_LOOKUP = {
+    Feint = true, Feinting = true, IsFeinting = true, FeintActive = true, DidFeint = true,
+}
+
+function DashState.classifyAnimAttackKind(lowerName)
+    if not lowerName or lowerName == "" then return nil end
+    if string.find(lowerName, "feint", 1, true) or string.find(lowerName, "cancel", 1, true) then
+        return "feint"
+    end
+    if string.find(lowerName, "heavy", 1, true) or string.find(lowerName, "m2", 1, true) then
+        return "heavy"
+    end
+    if string.find(lowerName, "light", 1, true)
+        or string.find(lowerName, "jab", 1, true)
+        or string.find(lowerName, "m1", 1, true)
+    then
+        return "light"
+    end
+    return nil
+end
+
 function DashState.isActionTrack(track)
     if not track or not track.IsPlaying then return false end
     local prio = track.Priority
@@ -3658,29 +3706,41 @@ function DashState.isActionTrack(track)
     return true
 end
 
-function DashState.isFeinting(attackerChar, oppOccupied)
+function DashState.isFeinting(attackerChar, oppOccupied, oppState)
     if not attackerChar then return false end
-    if type(attackerChar.GetAttribute) == "function" then
-        for _, attrName in ipairs({ "Feint", "Feinting", "IsFeinting", "FeintActive", "DidFeint" }) do
-            if attackerChar:GetAttribute(attrName) == true then
-                return true
+    for _, target in ipairs({ attackerChar, oppOccupied, oppState }) do
+        if target and type(target.GetAttribute) == "function" then
+            for _, attrName in ipairs(FEINT_FLAG_NAMES) do
+                if target:GetAttribute(attrName) == true then
+                    return true
+                end
             end
         end
     end
-    if oppOccupied and type(oppOccupied.FindFirstChild) == "function" then
-        for _, childName in ipairs({ "Feint", "Feinting", "IsFeinting", "FeintActive", "DidFeint" }) do
-            local child = oppOccupied:FindFirstChild(childName)
-            if child and child.Value == true then
-                return true
+    for _, folder in ipairs({ oppOccupied, oppState }) do
+        if folder and type(folder.FindFirstChild) == "function" then
+            for _, childName in ipairs(FEINT_FLAG_NAMES) do
+                local child = folder:FindFirstChild(childName)
+                if child and child.Value == true then
+                    return true
+                end
             end
         end
     end
     local oppHum = type(attackerChar.FindFirstChildOfClass) == "function" and attackerChar:FindFirstChildOfClass("Humanoid")
     local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
     if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
+        local checkSwap = DashState.lastAtkChar == attackerChar
+            and DashState.lastAtkHeavy ~= nil
+            and not DashState.lastAtkLanded
         for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
             if track.IsPlaying and track.Name then
-                if string.find(track.Name:lower(), "feint", 1, true) then
+                local kind = DashState.classifyAnimAttackKind(track.Name:lower())
+                if kind == "feint" then
+                    return true
+                elseif checkSwap and ((DashState.lastAtkHeavy == true and kind == "light")
+                    or (DashState.lastAtkHeavy == false and kind == "heavy"))
+                then
                     return true
                 end
             end
@@ -3689,43 +3749,299 @@ function DashState.isFeinting(attackerChar, oppOccupied)
     return false
 end
 
--- Detects M2->M1, M1->M2 rapid feint-cancels and trailing packets of an active feint.
+function DashState.cancelFeintCounter()
+    DashState.feintCounterGen = (DashState.feintCounterGen or 0) + 1
+    if DashState.feintCounterThread then
+        Session:Cancel(DashState.feintCounterThread)
+        DashState.feintCounterThread = nil
+    end
+end
+
+function DashState.canCounterFeintNow()
+    if not isCombatActive() or isCharacterBusy() then return false end
+    if DashState.isUltSuppressed and DashState.isUltSuppressed() then return false end
+    local now = os.clock()
+    local feintM1Lock = DashState.FEINT_M1_LOCKOUT_SEC or 0.10
+    if (now - lastManualM1Clock) < feintM1Lock or (now - lastPunchAttempt) < feintM1Lock then
+        return false
+    end
+    if Config.SmartStaminaGuard then
+        local staminaPct = getStaminaPercent()
+        if staminaPct and staminaPct < 5 then
+            return false
+        end
+    end
+    return true
+end
+
+function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
+    if not Config.AntiFeint or not isCombatActive() or not attackerCharacter then return false end
+    if DashState.isUltSuppressed and DashState.isUltSuppressed() then return false end
+    local now = detectedAt or os.clock()
+    local gapSec = DashState.FEINT_COUNTER_GAP_SEC or 0.25
+    if (now - (DashState.lastFeintCounterClk or 0)) < gapSec then
+        return false
+    end
+
+    local function isInFeintRange()
+        if not Config.EnforceDistance then return true end
+        if not myHrp or not myHrp.Parent then
+            myChar = LocalPlayer.Character
+            myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+            if not myHrp then return false end
+        end
+        local oppHrp = (attackerCharacter == cachedOpponent and cachedOppHrp and cachedOppHrp.Parent)
+            and cachedOppHrp
+            or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
+        if not oppHrp or not oppHrp.Parent then return false end
+        local dist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+        local grace = 0
+        if oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
+            local vel = oppHrp.AssemblyLinearVelocity
+            local toMeX = myHrp.Position.X - oppHrp.Position.X
+            local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
+            local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
+            if mag >= 0.05 then
+                local approachSpd = (vel.X * toMeX + vel.Z * toMeZ) / mag
+                if approachSpd > 2.5 then
+                    grace = math.clamp(approachSpd * 0.12, 0, 0.75)
+                end
+            end
+        end
+        return dist <= (Config.AutoDodgeDistance + grace)
+    end
+
+    local function tryFireNow(fireNow)
+        if not isInFeintRange() then return false end
+        if not (canCounterNow() or DashState.canCounterFeintNow()) then return false end
+        if fireM1Punch() ~= false then
+            DashState.lastFeintCounterClk = fireNow
+            DashState.statCounters = (DashState.statCounters or 0) + 1
+            return true
+        end
+        return false
+    end
+
+    DashState.cancelFeintCounter()
+    if tryFireNow(now) then
+        return true
+    end
+
+    local retryWindow = DashState.FEINT_COUNTER_RETRY_WINDOW_SEC or 0.24
+    local retryStep = DashState.FEINT_COUNTER_RETRY_INTERVAL_SEC or 0.02
+    local deadline = now + retryWindow
+    local gen = DashState.feintCounterGen
+    local function retryAttempt()
+        DashState.feintCounterThread = nil
+        if gen ~= DashState.feintCounterGen then return end
+        if not Config.AntiFeint or not isCombatActive() then return end
+        if not cachedOpponent or cachedOpponent ~= attackerCharacter or not attackerCharacter.Parent then return end
+        if DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
+        if DashState.lastHitClk and DashState.lastHitClk > now then return end
+        local curNow = os.clock()
+        if curNow > deadline then return end
+        if (curNow - (DashState.lastFeintCounterClk or 0)) < gapSec then return end
+        if tryFireNow(curNow) then
+            return
+        end
+        if curNow < deadline then
+            DashState.feintCounterThread = Session:Delay(math.min(retryStep, deadline - curNow), retryAttempt)
+        end
+    end
+    DashState.feintCounterThread = Session:Delay(retryStep, retryAttempt)
+    return false
+end
+
+function DashState.onOpponentFeint(attackerCharacter, nowClk, shouldCounter)
+    if not attackerCharacter then return end
+    local now = nowClk or os.clock()
+    DashState.attackSeq = (DashState.attackSeq or 0) + 1
+    DashState.lastFeintClk = now
+    DashState.lastFeintChar = attackerCharacter
+    DashState.lastAtkHeavy = nil
+    DashState.lastAtkChar = nil
+    DashState.lastAtkLanded = false
+    DashState.oppAttackDroppedClk = 0
+    if shouldCounter ~= false then
+        DashState.statFeints = (DashState.statFeints or 0) + 1
+    end
+    cancelPendingDodge()
+    flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
+    if Config.AntiFeint and shouldCounter ~= false then
+        DashState.dispatchFeintCounter(attackerCharacter, now)
+    end
+end
+
+function DashState.bindOpponentMonitor(oppChar)
+    if DashState.oppMonitorChar == oppChar and DashState.oppMonitorScope and DashState.oppMonitorScope.active then
+        return
+    end
+    if DashState.oppMonitorScope then
+        pcall(function() DashState.oppMonitorScope:Destroy() end)
+        DashState.oppMonitorScope = nil
+    end
+    DashState.oppMonitorChar = oppChar
+    DashState.oppAttackDroppedClk = 0
+    if not oppChar or not isRunning then return end
+
+    local scope = newCleanupScope()
+    DashState.oppMonitorScope = scope
+
+    local function triggerLiveFeint()
+        if not isCombatActive() or cachedOpponent ~= oppChar or not oppChar.Parent then return end
+        if DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
+        local now = os.clock()
+        if DashState.lastFeintChar == oppChar and (now - (DashState.lastFeintClk or 0)) < 0.08 then
+            return
+        end
+        DashState.onOpponentFeint(oppChar, now, true)
+    end
+
+    local function watchFeintAttributes(inst)
+        if inst and inst.AttributeChanged then
+            pcall(function()
+                scope:Connect(inst.AttributeChanged, function(attrName)
+                    if FEINT_FLAG_LOOKUP[attrName] and inst:GetAttribute(attrName) == true then
+                        triggerLiveFeint()
+                    end
+                end)
+            end)
+        end
+    end
+
+    local function watchFeintChild(child)
+        if not child or not child.Name then return end
+        if FEINT_FLAG_LOOKUP[child.Name] and child.Changed then
+            pcall(function()
+                scope:Connect(child.Changed, function(val)
+                    if val == true then triggerLiveFeint() end
+                end)
+            end)
+        elseif child.Name == "Attacking" and child.Changed then
+            pcall(function()
+                scope:Connect(child.Changed, function(val)
+                    if val == false and activeDodgeThread ~= nil
+                        and DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded
+                    then
+                        DashState.oppAttackDroppedClk = os.clock()
+                    end
+                end)
+            end)
+        end
+    end
+
+    local function watchAnimator(anim)
+        if not anim or not anim.AnimationPlayed then return end
+        pcall(function()
+            scope:Connect(anim.AnimationPlayed, function(track)
+                if not isCombatActive() or cachedOpponent ~= oppChar then return end
+                local tName = track and track.Name and track.Name:lower() or ""
+                local kind = DashState.classifyAnimAttackKind(tName)
+                if kind == "feint" then
+                    triggerLiveFeint()
+                    return
+                end
+                if kind and DashState.lastAtkChar == oppChar
+                    and DashState.lastAtkHeavy ~= nil
+                    and not DashState.lastAtkLanded
+                    and (os.clock() - (DashState.lastAtkClk or 0)) < 0.75
+                then
+                    if (DashState.lastAtkHeavy == true and kind == "light")
+                        or (DashState.lastAtkHeavy == false and kind == "heavy")
+                    then
+                        triggerLiveFeint()
+                    end
+                end
+            end)
+        end)
+    end
+
+    watchFeintAttributes(oppChar)
+    pcall(function()
+        local hum = type(oppChar.FindFirstChildOfClass) == "function" and oppChar:FindFirstChildOfClass("Humanoid")
+        local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum)
+        if anim then watchAnimator(anim) end
+        if oppChar.DescendantAdded then
+            scope:Connect(oppChar.DescendantAdded, function(desc)
+                if not isCombatActive() or cachedOpponent ~= oppChar then return end
+                if desc:IsA("Animator") then
+                    watchAnimator(desc)
+                elseif desc:IsA("Sound") and desc.Name and string.find(desc.Name:lower(), "feint", 1, true) then
+                    local hasActiveAttack = activeDodgeThread ~= nil
+                        or (DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded
+                            and (os.clock() - (DashState.lastAtkClk or 0)) < 0.75)
+                    if hasActiveAttack then
+                        triggerLiveFeint()
+                    elseif desc.Played then
+                        scope:Connect(desc.Played, function()
+                            if activeDodgeThread ~= nil or (DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded) then
+                                triggerLiveFeint()
+                            end
+                        end)
+                    end
+                end
+            end)
+        end
+    end)
+
+    pcall(function()
+        local oppState = States and oppChar.Name and States:FindFirstChild(oppChar.Name)
+        if not oppState then return end
+        watchFeintAttributes(oppState)
+        local oppOcc = oppState:FindFirstChild("Occupied")
+        if oppOcc then
+            watchFeintAttributes(oppOcc)
+            for _, c in ipairs(oppOcc:GetChildren()) do watchFeintChild(c) end
+            if oppOcc.ChildAdded then
+                scope:Connect(oppOcc.ChildAdded, watchFeintChild)
+            end
+        end
+    end)
+end
+
+-- Detects M2->M1, M1->M2 rapid feint-cancels, dropped-attack cancel bounces, and trailing packets of an active feint.
 -- Returns: isFeintDetected (boolean), shouldFireCounter (boolean)
-function DashState.classifyFeintTransition(attackerChar, isHeavy, isUltimate, oppOccupied, pktNow)
-    if DashState.isFeinting(attackerChar, oppOccupied) then
-        local canEmit = (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
+function DashState.classifyFeintTransition(attackerChar, isHeavy, isUltimate, oppOccupied, pktNow, oppState)
+    local gapSec = DashState.FEINT_COUNTER_GAP_SEC or 0.25
+    if DashState.isFeinting(attackerChar, oppOccupied, oppState) then
+        local canEmit = (pktNow - (DashState.lastFeintCounterClk or 0)) >= gapSec
         return true, canEmit
     end
-    -- Post-feint tail suppression: ignore companion packet fired right after a feint
+    -- Post-feint tail suppression: ignore companion/follow-up packet fired right after a feint
     if DashState.lastFeintChar == attackerChar
-        and (pktNow - DashState.lastFeintClk) < DashState.POST_FEINT_LOCKOUT_SEC
+        and (pktNow - (DashState.lastFeintClk or 0)) < (DashState.POST_FEINT_LOCKOUT_SEC or 0.34)
     then
         return true, false
     end
-    -- Cross-type rapid cancel: M2 -> M1 or M1 -> M2 while previous non-ult attack has not landed
+    -- Cross-type rapid cancel (M2 -> M1 or M1 -> M2) or mid-windup Attacking cancel bounce
     if not isUltimate
         and DashState.lastAtkChar == attackerChar
         and DashState.lastAtkHeavy ~= nil
-        and DashState.lastAtkHeavy ~= isHeavy
         and not DashState.lastAtkLanded
     then
-        local dt = pktNow - DashState.lastAtkClk
+        local dt = pktNow - (DashState.lastAtkClk or 0)
         local styleOff = STYLE_M2_OFFSET[cachedOppStyleLower] or 0
-        if DashState.lastAtkHeavy == true and isHeavy == false then
-            -- M2 -> M1 feint cancel (also catches held M2 canceled into M1 while watch is active)
-            local m2Window = DashState.FEINT_M2_TO_M1_SEC + math.min(styleOff, 0.0)
-            if styleOff > 0 then
-                m2Window = DashState.FEINT_M2_TO_M1_SEC + math.min(styleOff, 0.12)
+        if DashState.lastAtkHeavy ~= isHeavy then
+            if DashState.lastAtkHeavy == true and isHeavy == false then
+                -- M2 -> M1 feint cancel (never shrunk by fast styleOff; extended for slow/held M2 styles)
+                local m2Window = (DashState.FEINT_M2_TO_M1_SEC or 0.65) + math.clamp(styleOff, 0, 0.25)
+                if activeDodgeThread ~= nil or dt < m2Window then
+                    return true, (pktNow - (DashState.lastFeintCounterClk or 0)) >= gapSec
+                end
+            elseif DashState.lastAtkHeavy == false and isHeavy == true then
+                -- M1 -> M2 feint cancel (never shrunk by M2 style offset)
+                local m1Window = DashState.FEINT_M1_TO_M2_SEC or 0.42
+                if dt < m1Window or (activeDodgeThread ~= nil and dt < 0.48) then
+                    return true, (pktNow - (DashState.lastFeintCounterClk or 0)) >= gapSec
+                end
             end
-            if activeDodgeThread ~= nil or dt < m2Window then
-                return true, (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
-            end
-        elseif DashState.lastAtkHeavy == false and isHeavy == true then
-            -- M1 -> M2 feint cancel (only while M1 has not finished/connected)
-            local m1Window = DashState.FEINT_M1_TO_M2_SEC + math.min(styleOff, 0.0)
-            if dt < m1Window or (activeDodgeThread ~= nil and dt < 0.42) then
-                return true, (pktNow - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC
-            end
+        elseif DashState.oppAttackDroppedClk
+            and DashState.oppAttackDroppedClk > (DashState.lastAtkClk or 0)
+            and (pktNow - DashState.oppAttackDroppedClk) <= 0.26
+            and dt < 0.55
+        then
+            -- Previous unlanded attack canceled (Attacking -> false) and immediately replaced mid-windup
+            return true, (pktNow - (DashState.lastFeintCounterClk or 0)) >= gapSec
         end
     end
     return false, false
@@ -3750,54 +4066,59 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     then
         return
     end
-    if States and attackerCharacter.Name then
-        local oppState = States:FindFirstChild(attackerCharacter.Name)
-        local oppOccupied = oppState and oppState:FindFirstChild("Occupied")
-        if oppOccupied then
-            if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
-                DashState.lastFeintClk = nowClk
-                DashState.lastFeintChar = attackerCharacter
-                DashState.lastAtkHeavy = nil
-                DashState.lastAtkChar = nil
-                flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
-                if Config.AntiFeint and (nowClk - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC then
-                    local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
-                    local inRangeChk = (not Config.EnforceDistance)
-                        or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
-                    if inRangeChk and canCounterNow() then
-                        DashState.lastFeintCounterClk = nowClk
-                        fireM1Punch()
-                    end
+    local oppState = (States and attackerCharacter.Name) and States:FindFirstChild(attackerCharacter.Name) or nil
+    local oppOccupied = oppState and oppState:FindFirstChild("Occupied") or nil
+    if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied, oppState) then
+        if DashState.onOpponentFeint then
+            DashState.onOpponentFeint(attackerCharacter, nowClk, true)
+        else
+            DashState.attackSeq = (DashState.attackSeq or 0) + 1
+            DashState.lastFeintClk = nowClk
+            DashState.lastFeintChar = attackerCharacter
+            DashState.lastAtkHeavy = nil
+            DashState.lastAtkChar = nil
+            DashState.lastAtkLanded = false
+            DashState.statFeints = (DashState.statFeints or 0) + 1
+            flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
+            if Config.AntiFeint and (nowClk - (DashState.lastFeintCounterClk or 0)) >= (DashState.FEINT_COUNTER_GAP_SEC or 0.25) then
+                local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
+                local inRangeChk = (not Config.EnforceDistance)
+                    or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
+                if inRangeChk and canCounterNow() and fireM1Punch() ~= false then
+                    DashState.lastFeintCounterClk = nowClk
+                    DashState.statCounters = (DashState.statCounters or 0) + 1
                 end
-                return
             end
-            if isOpponentInterrupted and isOpponentInterrupted(oppOccupied) then
-                return
-            end
-            local attackingVal = oppOccupied:FindFirstChild("Attacking")
-            if attackingVal and attackingVal.Value == false then
-                local hasSwingAnim = false
-                local oppHum = type(attackerCharacter.FindFirstChildOfClass) == "function" and attackerCharacter:FindFirstChildOfClass("Humanoid")
-                local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
-                if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
-                    for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
-                        if DashState and DashState.isActionTrack then
-                            if DashState.isActionTrack(track) then
-                                hasSwingAnim = true
-                                break
-                            end
-                        elseif track.IsPlaying then
-                            local tName = track.Name and track.Name:lower() or ""
-                            if not (isIgnoredAnimName and isIgnoredAnimName(tName)) then
-                                hasSwingAnim = true
-                                break
-                            end
+        end
+        return
+    end
+    if oppOccupied then
+        if isOpponentInterrupted and isOpponentInterrupted(oppOccupied) then
+            return
+        end
+        local attackingVal = oppOccupied:FindFirstChild("Attacking")
+        if attackingVal and attackingVal.Value == false then
+            local hasSwingAnim = false
+            local oppHum = type(attackerCharacter.FindFirstChildOfClass) == "function" and attackerCharacter:FindFirstChildOfClass("Humanoid")
+            local oppAnim = oppHum and (oppHum:FindFirstChildOfClass("Animator") or oppHum)
+            if oppAnim and type(oppAnim.GetPlayingAnimationTracks) == "function" then
+                for _, track in ipairs(oppAnim:GetPlayingAnimationTracks()) do
+                    if DashState and DashState.isActionTrack then
+                        if DashState.isActionTrack(track) then
+                            hasSwingAnim = true
+                            break
+                        end
+                    elseif track.IsPlaying then
+                        local tName = track.Name and track.Name:lower() or ""
+                        if not (isIgnoredAnimName and isIgnoredAnimName(tName)) then
+                            hasSwingAnim = true
+                            break
                         end
                     end
                 end
-                if not hasSwingAnim then
-                    return
-                end
+            end
+            if not hasSwingAnim then
+                return
             end
         end
     end
@@ -3872,15 +4193,29 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
     local oppAnimator = oppHum and oppHum:FindFirstChildOfClass("Animator") or oppHum
 
     local lastSwingAnimClock = 0
+    local feintDetectedByAnim = false
     if oppAnimator and oppAnimator.AnimationPlayed then
         activeHeavyAnimConn = oppAnimator.AnimationPlayed:Connect(function(animTrack)
             if token ~= dodgeGeneration then return end
+            local tName = animTrack and animTrack.Name and animTrack.Name:lower() or ""
+            local animKind = DashState and DashState.classifyAnimAttackKind and DashState.classifyAnimAttackKind(tName) or nil
+            -- Heavy -> Light or explicit Feint/Cancel track during M2 watch is a feint, NEVER a Slugger release!
+            if animKind == "feint" or animKind == "light" then
+                feintDetectedByAnim = true
+                if DashState and DashState.onOpponentFeint then
+                    DashState.onOpponentFeint(attackerCharacter, os.clock(), true)
+                else
+                    dodgeGeneration = dodgeGeneration + 1
+                    cleanupHeavyAnimConn()
+                    activeDodgeThread = nil
+                end
+                return
+            end
             if DashState and DashState.isActionTrack then
                 if DashState.isActionTrack(animTrack) then
                     lastSwingAnimClock = os.clock()
                 end
             else
-                local tName = animTrack and animTrack.Name and animTrack.Name:lower() or ""
                 if not isIgnoredAnimName(tName) then
                     lastSwingAnimClock = os.clock()
                 end
@@ -3894,6 +4229,12 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
         while isRunning and token == dodgeGeneration do
             local now = os.clock()
             local elapsed = now - startTime
+            if feintDetectedByAnim then
+                dodgeGeneration = dodgeGeneration + 1
+                cleanupHeavyAnimConn()
+                activeDodgeThread = nil
+                return
+            end
             if elapsed >= maxHeldSec then
                 dodgeGeneration = dodgeGeneration + 1
                 cleanupHeavyAnimConn()
@@ -3912,22 +4253,29 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 activeDodgeThread = nil
                 return
             end
-            if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
-                dodgeGeneration = dodgeGeneration + 1
+            if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied, oppState) then
                 cleanupHeavyAnimConn()
-                activeDodgeThread = nil
-                DashState.lastFeintClk = now
-                DashState.lastFeintChar = attackerCharacter
-                DashState.lastAtkHeavy = nil
-                DashState.lastAtkChar = nil
-                flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
-                if Config.AntiFeint and (now - DashState.lastFeintCounterClk) >= DashState.FEINT_COUNTER_GAP_SEC then
-                    local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
-                    local inRangeChk = (not Config.EnforceDistance)
-                        or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
-                    if inRangeChk and canCounterNow() then
-                        DashState.lastFeintCounterClk = now
-                        fireM1Punch()
+                if DashState.onOpponentFeint then
+                    DashState.onOpponentFeint(attackerCharacter, now, true)
+                else
+                    dodgeGeneration = dodgeGeneration + 1
+                    activeDodgeThread = nil
+                    DashState.attackSeq = (DashState.attackSeq or 0) + 1
+                    DashState.lastFeintClk = now
+                    DashState.lastFeintChar = attackerCharacter
+                    DashState.lastAtkHeavy = nil
+                    DashState.lastAtkChar = nil
+                    DashState.lastAtkLanded = false
+                    DashState.statFeints = (DashState.statFeints or 0) + 1
+                    flashAttackTelegraph(COLOR_TELEGRAPH_FEINT, 0.30)
+                    if Config.AntiFeint and (now - (DashState.lastFeintCounterClk or 0)) >= (DashState.FEINT_COUNTER_GAP_SEC or 0.25) then
+                        local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
+                        local inRangeChk = (not Config.EnforceDistance)
+                            or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
+                        if inRangeChk and canCounterNow() and fireM1Punch() ~= false then
+                            DashState.lastFeintCounterClk = now
+                            DashState.statCounters = (DashState.statCounters or 0) + 1
+                        end
                     end
                 end
                 return
@@ -3941,12 +4289,13 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                     holdStartClock = now
                     flashAttackTelegraph(COLOR_TELEGRAPH_HOLD, 0.90)
                 elseif lastSwingAnimClock > holdStartClock and (now - holdStartClock) >= 0.04 then
-                    -- New action swing played while holding -> released
+                    -- New heavy release swing played while holding -> released
                     break
                 end
             elseif detectedHold then
-                -- If Attacking already flipped false without a new action swing, treat as canceled/feinted
+                -- If Attacking already flipped false without a new heavy swing, treat as canceled/feinted
                 if attackingVal and attackingVal.Value == false and lastSwingAnimClock <= holdStartClock then
+                    if DashState then DashState.oppAttackDroppedClk = now end
                     dodgeGeneration = dodgeGeneration + 1
                     cleanupHeavyAnimConn()
                     activeDodgeThread = nil
@@ -3956,6 +4305,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
             else
                 if elapsed >= 0.18 and attackingVal and attackingVal.Value == false then
                     -- Heavy windup aborted early before releasing
+                    if DashState then DashState.oppAttackDroppedClk = now end
                     dodgeGeneration = dodgeGeneration + 1
                     cleanupHeavyAnimConn()
                     activeDodgeThread = nil
@@ -3974,10 +4324,14 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
         end
 
         cleanupHeavyAnimConn()
-        if not isRunning or token ~= dodgeGeneration then return end
-        if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied) then
-            dodgeGeneration = dodgeGeneration + 1
-            activeDodgeThread = nil
+        if not isRunning or token ~= dodgeGeneration or feintDetectedByAnim then return end
+        if DashState and DashState.isFeinting and DashState.isFeinting(attackerCharacter, oppOccupied, oppState) then
+            if DashState.onOpponentFeint then
+                DashState.onOpponentFeint(attackerCharacter, os.clock(), true)
+            else
+                dodgeGeneration = dodgeGeneration + 1
+                activeDodgeThread = nil
+            end
             return
         end
         if DashState and type(watchSeq) == "number" and watchSeq ~= DashState.attackSeq then
@@ -4006,6 +4360,37 @@ local function bindAttackListener()
             end
         end))
     end
+    -- Optional secondary feint remotes (if the arena exposes a dedicated Feint/Cancel RemoteEvent)
+    pcall(function()
+        local remFolder = ReplicatedStorage and ReplicatedStorage:FindFirstChild("RemoteEvents")
+        if not remFolder then return end
+        for _, rem in ipairs(remFolder:GetChildren()) do
+            if rem ~= ReplicateTryAttack and rem:IsA("RemoteEvent") and rem.Name then
+                local rLow = rem.Name:lower()
+                if string.find(rLow, "feint", 1, true) then
+                    trackConn("ExtraFeint_" .. rem.Name, rem.OnClientEvent:Connect(function(...)
+                        if not isCombatActive() or not cachedOpponent then return end
+                        local args = table.pack(...)
+                        local matched = false
+                        for i = 1, args.n do
+                            local a = args[i]
+                            if a == cachedOpponent or a == cachedOppName then
+                                matched = true
+                                break
+                            elseif type(a) == "table" and (a[1] == cachedOpponent or a[2] == cachedOpponent or a.Character == cachedOpponent) then
+                                matched = true
+                                break
+                            end
+                        end
+                        if matched and DashState and DashState.onOpponentFeint then
+                            if DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
+                            DashState.onOpponentFeint(cachedOpponent, os.clock(), true)
+                        end
+                    end))
+                end
+            end
+        end
+    end)
     if not ReplicateTryAttack then return end
 trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(payload)
     if not isCombatActive() then return end
@@ -4023,7 +4408,7 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         local bLen = buffer.len(rawBuf)
         if bLen < 6 then return end
         local strLen = buffer.readu32(rawBuf, 2)
-        if strLen < 20 or (6 + strLen) > bLen then return end
+        if strLen < 4 or (6 + strLen) > bLen then return end
         attackStr = buffer.readstring(rawBuf, 6, strLen)
     elseif type(rawBuf) == "string" then
         attackStr = rawBuf
@@ -4031,12 +4416,18 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         return
     end
 
-    if not attackStr or #attackStr < 20 then return end
+    local payloadFeintFlag = (payload.Feint == true) or (payload.IsFeint == true)
+        or (payload[3] == true)
+        or (type(payload[3]) == "string" and string.find(payload[3]:lower(), "feint", 1, true) ~= nil)
+    if not attackStr then return end
+    local strHasFeint = string.find(attackStr:lower(), "feint", 1, true) ~= nil
+    if #attackStr < 20 and not strHasFeint and not payloadFeintFlag then return end
 
-    -- Zero-allocation direct byte evaluation
-    local isHeavy    = (string.byte(attackStr, 5) == 49)
-    local isUltimate = (string.byte(attackStr, 6) == 49)
-    local isFeint    = (string.byte(attackStr, 20) == 49)
+    -- Zero-allocation direct byte evaluation + resilient feint bit/flag detection
+    local isHeavy    = (#attackStr >= 5) and (string.byte(attackStr, 5) == 49) or false
+    local isUltimate = (#attackStr >= 6) and (string.byte(attackStr, 6) == 49) or false
+    local b20        = (#attackStr >= 20) and string.byte(attackStr, 20) or nil
+    local isFeint    = (b20 == 49) or (b20 == 1) or strHasFeint or payloadFeintFlag
 
     -- Authoritative Self-Packet Awareness (Local Ult Safe, Mobile Heavy Lockout & Mobile Light Hold)
     if attackerCharacter == myChar then
@@ -4129,7 +4520,7 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
             local oppState = States and attackerCharacter.Name and States:FindFirstChild(attackerCharacter.Name)
             local oppOcc = oppState and oppState:FindFirstChild("Occupied")
             if DashState.classifyFeintTransition then
-                local feintHit, emitCounter = DashState.classifyFeintTransition(attackerCharacter, isHeavy, isUltimate, oppOcc, pktNow)
+                local feintHit, emitCounter = DashState.classifyFeintTransition(attackerCharacter, isHeavy, isUltimate, oppOcc, pktNow, oppState)
                 if feintHit then
                     isFeint = true
                     shouldCounterFeint = emitCounter
@@ -4172,8 +4563,12 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     local combatRange = Config.AutoDodgeDistance + lungeGrace
     local inCombatRange = (not Config.EnforceDistance) or (currentDistance <= combatRange)
 
-    -- Priority 1: Feint (explicit byte 20, feint state/anim, OR rapid M2->M1 / M1->M2 cancel)
+    -- Priority 1: Feint (explicit byte 20/flag, feint state/anim/sound, OR rapid M2->M1 / M1->M2 cancel)
     if isFeint then
+        if DashState and DashState.onOpponentFeint then
+            DashState.onOpponentFeint(attackerCharacter, pktNow, shouldCounterFeint)
+            return
+        end
         if DashState then
             DashState.attackSeq = (DashState.attackSeq or 0) + 1
             DashState.lastFeintClk = pktNow
@@ -4181,6 +4576,7 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
             DashState.lastAtkHeavy = nil
             DashState.lastAtkChar = nil
             DashState.lastAtkLanded = false
+            DashState.oppAttackDroppedClk = 0
             if shouldCounterFeint then
                 DashState.statFeints = (DashState.statFeints or 0) + 1
             end
@@ -4190,12 +4586,11 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         if not Config.AntiFeint or not shouldCounterFeint then
             return
         end
-        if inCombatRange and canCounterNow() then
+        if inCombatRange and canCounterNow() and fireM1Punch() ~= false then
             if DashState then
                 DashState.lastFeintCounterClk = pktNow
                 DashState.statCounters = (DashState.statCounters or 0) + 1
             end
-            fireM1Punch()
         end
         return
     end
@@ -4209,6 +4604,7 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         DashState.lastAtkHeavy = if isUltimate then nil else isHeavy
         DashState.lastAtkChar = attackerCharacter
         DashState.lastAtkLanded = false
+        DashState.oppAttackDroppedClk = 0
     end
 
     local isHeavyAttack = isHeavy and not isUltimate
