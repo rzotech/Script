@@ -455,6 +455,10 @@ local DashState = {
     FEINT_M1_LOCKOUT_SEC = 0.10,
     FEINT_M2_TO_M1_SEC = 0.65,
     FEINT_M1_TO_M2_SEC = 0.42,
+    EDGE_BAND_STUDS = 1.25,
+    EDGE_M1_FEINT_CUSHION_SEC = 0.05,
+    EDGE_M2_FEINT_CUSHION_SEC = 0.07,
+    FEINT_RIM_TOLERANCE_STUDS = 0.35,
     DASH_COOLDOWN_SEC = 0.24,
     MAX_HELD_HEAVY_SEC = 2.0,
     ENEMY_PASSIVE_ULT_SEC = 7.5,
@@ -3795,20 +3799,8 @@ function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
             or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
         if not oppHrp or not oppHrp.Parent then return false end
         local dist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
-        local grace = 0
-        if oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
-            local vel = oppHrp.AssemblyLinearVelocity
-            local toMeX = myHrp.Position.X - oppHrp.Position.X
-            local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
-            local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
-            if mag >= 0.05 then
-                local approachSpd = (vel.X * toMeX + vel.Z * toMeZ) / mag
-                if approachSpd > 2.5 then
-                    grace = math.clamp(approachSpd * 0.12, 0, 0.75)
-                end
-            end
-        end
-        return dist <= (Config.AutoDodgeDistance + grace)
+        local rimTol = DashState.FEINT_RIM_TOLERANCE_STUDS or 0.35
+        return dist <= (Config.AutoDodgeDistance + rimTol)
     end
 
     local function tryFireNow(fireNow)
@@ -3920,8 +3912,9 @@ function DashState.bindOpponentMonitor(oppChar)
         elseif child.Name == "Attacking" and child.Changed then
             pcall(function()
                 scope:Connect(child.Changed, function(val)
-                    if val == false and activeDodgeThread ~= nil
+                    if val == false
                         and DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded
+                        and (activeDodgeThread ~= nil or (os.clock() - (DashState.lastAtkClk or 0)) < 0.80)
                     then
                         DashState.oppAttackDroppedClk = os.clock()
                     end
@@ -3956,45 +3949,83 @@ function DashState.bindOpponentMonitor(oppChar)
         end)
     end
 
+    local function watchFeintSound(soundObj, triggerIfImmediate)
+        if not soundObj or not soundObj.Name then return end
+        if not string.find(soundObj.Name:lower(), "feint", 1, true) then return end
+        local function onSoundTriggered()
+            if not isCombatActive() or cachedOpponent ~= oppChar then return end
+            local hasActiveAttack = activeDodgeThread ~= nil
+                or (DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded
+                    and (os.clock() - (DashState.lastAtkClk or 0)) < 0.80)
+            if hasActiveAttack then
+                triggerLiveFeint()
+            end
+        end
+        if triggerIfImmediate then
+            onSoundTriggered()
+        end
+        if soundObj.Played then
+            pcall(function() scope:Connect(soundObj.Played, onSoundTriggered) end)
+        end
+    end
+
     watchFeintAttributes(oppChar)
     pcall(function()
         local hum = type(oppChar.FindFirstChildOfClass) == "function" and oppChar:FindFirstChildOfClass("Humanoid")
         local anim = hum and (hum:FindFirstChildOfClass("Animator") or hum)
         if anim then watchAnimator(anim) end
+        if type(oppChar.GetDescendants) == "function" then
+            for _, desc in ipairs(oppChar:GetDescendants()) do
+                if desc:IsA("Sound") then
+                    watchFeintSound(desc, false)
+                end
+            end
+        end
         if oppChar.DescendantAdded then
             scope:Connect(oppChar.DescendantAdded, function(desc)
                 if not isCombatActive() or cachedOpponent ~= oppChar then return end
                 if desc:IsA("Animator") then
                     watchAnimator(desc)
-                elseif desc:IsA("Sound") and desc.Name and string.find(desc.Name:lower(), "feint", 1, true) then
-                    local hasActiveAttack = activeDodgeThread ~= nil
-                        or (DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded
-                            and (os.clock() - (DashState.lastAtkClk or 0)) < 0.75)
-                    if hasActiveAttack then
-                        triggerLiveFeint()
-                    elseif desc.Played then
-                        scope:Connect(desc.Played, function()
-                            if activeDodgeThread ~= nil or (DashState.lastAtkChar == oppChar and not DashState.lastAtkLanded) then
-                                triggerLiveFeint()
-                            end
-                        end)
-                    end
+                elseif desc:IsA("Sound") then
+                    watchFeintSound(desc, true)
                 end
             end)
         end
     end)
 
-    pcall(function()
-        local oppState = States and oppChar.Name and States:FindFirstChild(oppChar.Name)
+    local function attachOppOccupied(oppOcc)
+        if not oppOcc then return end
+        watchFeintAttributes(oppOcc)
+        if type(oppOcc.GetChildren) == "function" then
+            for _, c in ipairs(oppOcc:GetChildren()) do watchFeintChild(c) end
+        end
+        if oppOcc.ChildAdded then
+            pcall(function() scope:Connect(oppOcc.ChildAdded, watchFeintChild) end)
+        end
+    end
+
+    local function attachOppState(oppState)
         if not oppState then return end
         watchFeintAttributes(oppState)
-        local oppOcc = oppState:FindFirstChild("Occupied")
-        if oppOcc then
-            watchFeintAttributes(oppOcc)
-            for _, c in ipairs(oppOcc:GetChildren()) do watchFeintChild(c) end
-            if oppOcc.ChildAdded then
-                scope:Connect(oppOcc.ChildAdded, watchFeintChild)
-            end
+        attachOppOccupied(oppState:FindFirstChild("Occupied"))
+        if oppState.ChildAdded then
+            pcall(function()
+                scope:Connect(oppState.ChildAdded, function(c)
+                    if c and c.Name == "Occupied" then attachOppOccupied(c) end
+                end)
+            end)
+        end
+    end
+
+    pcall(function()
+        if not States or not oppChar.Name then return end
+        local oppState = States:FindFirstChild(oppChar.Name)
+        if oppState then
+            attachOppState(oppState)
+        elseif States.ChildAdded then
+            scope:Connect(States.ChildAdded, function(c)
+                if c and c.Name == oppChar.Name then attachOppState(c) end
+            end)
         end
     end)
 end
@@ -4134,21 +4165,41 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     if not oppHrp or not oppHrp.Parent then return end
 
     local nowDist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
-    if type(startDist) == "number" and oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
-        local vel = oppHrp.AssemblyLinearVelocity
+    if Config.EnforceDistance and nowDist > Config.AutoDodgeDistance then
+        return
+    end
+    if myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
         local toMeX = myHrp.Position.X - oppHrp.Position.X
         local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
         local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
         if mag >= 0.05 then
-            local approachSpeed = (vel.X * toMeX + vel.Z * toMeZ) / mag
-            if approachSpeed < -2.8 and (nowDist - startDist) > 0.45 then
-                return
+            local dirX, dirZ = toMeX / mag, toMeZ / mag
+            -- Rim facing guard: ignore off-angle/sideways whiffs on the edge of the circle
+            if oppHrp.CFrame and oppHrp.CFrame.LookVector and oppHrp.CFrame.LookVector.X then
+                local look = oppHrp.CFrame.LookVector
+                local lookMag = math.sqrt(look.X * look.X + look.Z * look.Z)
+                if lookMag >= 0.05 then
+                    local facingDot = (look.X * dirX + look.Z * dirZ) / lookMag
+                    local onRim = Config.EnforceDistance and nowDist >= math.max(0, Config.AutoDodgeDistance - 1.5)
+                    if (onRim and facingDot < 0.25) or facingDot < -0.25 then
+                        return
+                    end
+                end
+            end
+            if type(startDist) == "number" and oppHrp.AssemblyLinearVelocity then
+                local vel = oppHrp.AssemblyLinearVelocity
+                local approachSpeed = vel.X * dirX + vel.Z * dirZ
+                if approachSpeed < -2.8 and (nowDist - startDist) > 0.45 then
+                    return
+                end
+                -- On the outer rim of the circle, abort if opponent is pulling back/spacing rather than committing
+                if Config.EnforceDistance and nowDist >= math.max(0, Config.AutoDodgeDistance - 0.55)
+                    and (approachSpeed < -0.8 or (nowDist - startDist) > 0.20)
+                then
+                    return
+                end
             end
         end
-    end
-
-    if Config.EnforceDistance and nowDist > Config.AutoDodgeDistance then
-        return
     end
     local coolingDown = DashState and (nowClk - DashState.lastDashClk) < DashState.DASH_COOLDOWN_SEC
     if coolingDown or not canExecuteDodge() then
@@ -4481,12 +4532,9 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     end
     if not oppHrp then return end
 
-    -- Horizontal (XZ) distance matches the 2D floor range circle 1:1
+    -- Horizontal (XZ) distance matches the 2D floor range circle 1:1.
+    -- Always track Ult Safe and feint transitions even when Packet #1 starts outside the circle edge.
     local currentDistance = getHorizontalDistance(myHrp.Position, oppHrp.Position)
-    if Config.EnforceDistance and currentDistance > MAX_FEATURE_RANGE then
-        return
-    end
-
     local pktNow = os.clock()
 
     -- Ult Safe Guard: pause dodge/counter during our own Ult or against Enemy White Ash Counter-Ult
@@ -4540,28 +4588,15 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         end
     end
 
-    -- Ghost Style Instant Counter Pulse (only when Ghost is equipped and attack is not a feint)
-    if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" and not isFeint and UseSpecial then
+    -- Strict 1:1 circle radius for Auto Dodge & Auto Counter M2 (never auto-dash outside the visible ring)
+    local effectiveRange = math.min(Config.AutoDodgeDistance, MAX_FEATURE_RANGE)
+    local inCombatRange = (not Config.EnforceDistance) or (currentDistance <= effectiveRange)
+
+    -- Ghost Style Instant Counter Pulse (only inside combat range and never on feints)
+    if Config.GhostAbilityCounter and cachedMyStyleLower == "ghost" and not isFeint and inCombatRange and UseSpecial then
         UseSpecial:Fire({ PushDirection = "Down" })
         UseSpecial:Fire({ PushDirection = "Up" })
     end
-
-    -- Unified combat radius (+ bounded forward lunge projection only when enemy is actively rushing toward us)
-    local lungeGrace = 0
-    if oppHrp.AssemblyLinearVelocity and myHrp.Position and myHrp.Position.X and oppHrp.Position and oppHrp.Position.X then
-        local vel = oppHrp.AssemblyLinearVelocity
-        local toMeX = myHrp.Position.X - oppHrp.Position.X
-        local toMeZ = myHrp.Position.Z - oppHrp.Position.Z
-        local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
-        if mag >= 0.05 then
-            local approachSpd = (vel.X * toMeX + vel.Z * toMeZ) / mag
-            if approachSpd > 2.5 then
-                lungeGrace = math.clamp(approachSpd * 0.12, 0, isHeavy and 1.10 or 0.75)
-            end
-        end
-    end
-    local combatRange = Config.AutoDodgeDistance + lungeGrace
-    local inCombatRange = (not Config.EnforceDistance) or (currentDistance <= combatRange)
 
     -- Priority 1: Feint (explicit byte 20/flag, feint state/anim/sound, OR rapid M2->M1 / M1->M2 cancel)
     if isFeint then
@@ -4635,6 +4670,16 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
 
     local baseDelay = isUltimate and Config.UltDelay or (isHeavy and Config.M2Delay or Config.M1Delay)
     local effDelay = getEffectiveDelay(baseDelay, isHeavyAttack)
+    -- Edge-of-circle feint verification cushion: at the rim of the floor ring, give feint signals a brief window before dodging
+    if Config.AntiFeint and Config.EnforceDistance and not isUltimate and DashState then
+        local edgeBand = DashState.EDGE_BAND_STUDS or 1.25
+        if currentDistance >= math.max(0, Config.AutoDodgeDistance - edgeBand) then
+            local edgeCushion = isHeavyAttack
+                and (DashState.EDGE_M2_FEINT_CUSHION_SEC or 0.07)
+                or (DashState.EDGE_M1_FEINT_CUSHION_SEC or 0.05)
+            effDelay = effDelay + edgeCushion
+        end
+    end
 
     if isHeavyAttack and Config.DetectHeldHeavy then
         scheduleHeldHeavyWatch(effDelay, attackerCharacter, pktNow, currentDistance, watchSeq)
