@@ -10,7 +10,15 @@
 
 -- Universal Executor Environment & sUNC Service Cloning
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
-local safeClone = (type(cloneref) == "function") and cloneref or function(inst) return inst end
+local function safeClone(inst)
+    if type(cloneref) == "function" then
+        local ok, cloned = pcall(cloneref, inst)
+        if ok and cloned ~= nil then
+            return cloned
+        end
+    end
+    return inst
+end
 
 local function getService(name)
     return safeClone(game:GetService(name))
@@ -91,6 +99,142 @@ Session:Add(function()
         ENV.RZOUBG_SESSION, ENV.LOADED_RZOUBG, ENV.UNLOAD_RZOUBG = nil, nil, nil
     end
 end)
+
+local BASELINE_PING_MS = 60
+
+local STYLE_M2_OFFSET = {
+    -- Fast M2 windup styles
+    ghost = -0.05,
+    chronos = -0.05,
+    ["hands low"] = -0.05,
+    counter = -0.05,
+    bullet = -0.05,
+    surgeon = -0.04,
+    shotgun = -0.04,
+    freedom = -0.04,
+    kimura = -0.04,
+    ["long guard"] = -0.04,
+    trickster = -0.04,
+    wolf = -0.03,
+    hitman = -0.03,
+    hawk = -0.03,
+    ["white ash"] = -0.03,
+    whiteash = -0.03,
+    -- Slow / heavy M2 windup styles
+    ippo = 0.06,
+    charge = 0.07,
+    joe = 0.08,
+    deimos = 0.09,
+    turtle = 0.10,
+    slugger = 0.12,
+    hammer = 0.12,
+    smash = 0.13,
+    ["iron fist"] = 0.14,
+}
+
+local PASSIVE_ULT_STYLES = {
+    ["white ash"] = true,
+    whiteash = true,
+}
+
+local COLOR_RANGE_IN       = Color3.fromRGB(50, 255, 100)
+local COLOR_RANGE_OUT      = Color3.fromRGB(255, 50, 50)
+local COLOR_TELEGRAPH_M1   = Color3.fromRGB(255, 225, 50)
+local COLOR_TELEGRAPH_M2   = Color3.fromRGB(255, 145, 30)
+local COLOR_TELEGRAPH_HOLD = Color3.fromRGB(255, 255, 190)
+local COLOR_TELEGRAPH_ULT  = Color3.fromRGB(190, 70, 255)
+local COLOR_TELEGRAPH_FEINT = Color3.fromRGB(70, 170, 255)
+
+local IGNORED_ANIM_TOKENS = {
+    "idle", "walk", "run", "jump", "fall", "climb", "swim",
+    "dash", "dodge", "block", "guard", "stun", "hit",
+    "feint", "stance", "pose", "equip", "breath", "emote", "taunt", "stagger", "knockback", "recovery",
+}
+
+local function findFirstChildByNames(parent, names)
+    if not parent then return nil end
+    for _, name in ipairs(names) do
+        local found = parent:FindFirstChild(name)
+        if found then return found end
+    end
+    return nil
+end
+
+local function getHorizontalDistance(posA, posB)
+    local dx = posA.X - posB.X
+    local dz = posA.Z - posB.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function isIgnoredAnimName(lowerName)
+    if not lowerName or lowerName == "" then return false end
+    for _, tok in ipairs(IGNORED_ANIM_TOKENS) do
+        if string.find(lowerName, tok, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasHoldAttribute(obj)
+    if not obj then return false end
+    for _, attrName in ipairs({ "Charging", "HoldingHeavy", "HeavyCharge", "HoldingM2", "Charge" }) do
+        local val = obj:GetAttribute(attrName)
+        if val == true or (type(val) == "number" and val > 0) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasHoldValueChild(folder)
+    if not folder then return false end
+    for _, child in ipairs(folder:GetChildren()) do
+        local lname = child.Name:lower()
+        if string.find(lname, "charg", 1, true) or string.find(lname, "hold", 1, true) then
+            if child:IsA("BoolValue") and child.Value == true then
+                return true
+            elseif (child:IsA("NumberValue") or child:IsA("IntValue")) and child.Value > 0 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function isOpponentHoldingHeavy(attackerChar, oppState, oppOccupied, oppAnimator)
+    if hasHoldAttribute(attackerChar) or hasHoldAttribute(oppState) or hasHoldAttribute(oppOccupied) then
+        return true
+    end
+    if hasHoldValueChild(oppOccupied) or hasHoldValueChild(oppState) then
+        return true
+    end
+    if oppAnimator then
+        for _, track in ipairs(oppAnimator:GetPlayingAnimationTracks()) do
+            if track.IsPlaying then
+                local tName = track.Name and track.Name:lower() or ""
+                if string.find(tName, "charg", 1, true) or string.find(tName, "hold", 1, true) then
+                    return true
+                end
+                if not isIgnoredAnimName(tName) and track.Speed <= 0.22 and (track.Speed <= 0.05 or track.TimePosition >= 0.04) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function isOpponentInterrupted(oppOccupied)
+    if not oppOccupied then return false end
+    local stunned = oppOccupied:FindFirstChild("Stunned")
+    local ragdoll = oppOccupied:FindFirstChild("Ragdolled")
+    local dashing = oppOccupied:FindFirstChild("Dashing")
+    if (stunned and stunned.Value == true) or (ragdoll and ragdoll.Value == true) or (dashing and dashing.Value == true) then
+        return true
+    end
+    return false
+end
 
 local function initialize()
 -- Core Engine Services
@@ -395,8 +539,10 @@ end
 Session:Add(cancelPendingDodge)
 
 local function isCombatActive()
-    return isRunning and not isMenuOpen and isWindowFocused
-        and UserInputService:GetFocusedTextBox() == nil
+    local focusedBox = type(UserInputService.GetFocusedTextBox) == "function"
+        and UserInputService:GetFocusedTextBox()
+        or nil
+    return isRunning and not isMenuOpen and isWindowFocused and focusedBox == nil
 end
 
 local function validateConfig(data)
@@ -527,7 +673,13 @@ local function loadConfigFromDisk()
     return true, "loaded"
 end
 
-local configLoaded, configLoadStatus, configLoadDetail = loadConfigFromDisk()
+local configLoaded
+do
+    local ok, st, dt = loadConfigFromDisk()
+    configLoaded = ok
+    DashState.configLoadStatus = st
+    DashState.configLoadDetail = dt
+end
 Session:Add(function()
     if saveDebounceThread and Config.AutoSave then saveConfigToDisk() end
     saveDebounceThread = nil
@@ -536,6 +688,7 @@ end)
 -- =============================================================================
 -- CASCADE UI LIBRARY LOADER & WHITE/BLACK HD THEME
 -- =============================================================================
+local function loadCascadeLibrary()
 local CASCADE_CACHE = "RZOHub/cascade_v140.luau"
 local CASCADE_URLS = {
     "https://github.com/cascadeui/Cascade/releases/download/v1.4.0/dist.luau",
@@ -548,9 +701,6 @@ local CASCADE_HASHES = {
 
 -- Verify cached and downloaded code before loadstring; no executor crypto API is required.
 local function sha256(source)
-    if type(buffer) ~= "table" or type(buffer.create) ~= "function" then
-        error("Executor missing buffer API for SHA-256 verification.")
-    end
     local constants = {
         0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
         0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -562,12 +712,31 @@ local function sha256(source)
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
     }
     local state = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19}
-    local size = math.floor((#source + 8) / 64 + 1) * 64
-    local message = buffer.create(size)
-    buffer.writestring(message, 0, source)
-    buffer.writeu8(message, #source, 0x80)
-    for index = 0, 7 do
-        buffer.writeu8(message, size - 1 - index, math.floor((#source * 8) / 2 ^ (8 * index)) % 256)
+    local srcLen = #source
+    local size = math.floor((srcLen + 8) / 64 + 1) * 64
+    local readByte
+    if type(buffer) == "table" and type(buffer.create) == "function" then
+        local message = buffer.create(size)
+        buffer.writestring(message, 0, source)
+        buffer.writeu8(message, srcLen, 0x80)
+        for index = 0, 7 do
+            buffer.writeu8(message, size - 1 - index, math.floor((srcLen * 8) / 2 ^ (8 * index)) % 256)
+        end
+        readByte = function(pos) return buffer.readu8(message, pos) end
+    else
+        local bytes = table.create(size, 0)
+        local chunk = 4096
+        for startIdx = 1, srcLen, chunk do
+            local endIdx = math.min(startIdx + chunk - 1, srcLen)
+            for i = startIdx, endIdx do
+                bytes[i] = string.byte(source, i)
+            end
+        end
+        bytes[srcLen + 1] = 0x80
+        for index = 0, 7 do
+            bytes[size - index] = math.floor((srcLen * 8) / 2 ^ (8 * index)) % 256
+        end
+        readByte = function(pos) return bytes[pos + 1] end
     end
     local words = table.create(64, 0)
     local bxor, band, bnot, rotate, shift = bit32.bxor, bit32.band, bit32.bnot, bit32.rrotate, bit32.rshift
@@ -575,8 +744,8 @@ local function sha256(source)
     for offset = 0, size - 1, 64 do
         for index = 1, 16 do
             local pos = offset + (index - 1) * 4
-            words[index] = buffer.readu8(message, pos) * 0x1000000 + buffer.readu8(message, pos + 1) * 0x10000
-                + buffer.readu8(message, pos + 2) * 0x100 + buffer.readu8(message, pos + 3)
+            words[index] = readByte(pos) * 0x1000000 + readByte(pos + 1) * 0x10000
+                + readByte(pos + 2) * 0x100 + readByte(pos + 3)
         end
         for index = 17, 64 do
             local x, y = words[index - 15], words[index - 2]
@@ -620,13 +789,21 @@ local function compileCascadeSource(src)
 end
 
 local function fetchCascadeHttp(url)
-    local okGet, body = pcall(function() return game:HttpGet(url) end)
+    local okGet, body = pcall(function() return game:HttpGet(url, true) end)
     if okGet and type(body) == "string" and #body > 1000 then
         return body
     end
-    local reqFn = request or http_request or (syn and syn.request)
+    okGet, body = pcall(function() return game:HttpGet(url) end)
+    if okGet and type(body) == "string" and #body > 1000 then
+        return body
+    end
+    local reqFn = request or http_request or (syn and syn.request) or (http and http.request) or (fluxus and fluxus.request)
     if type(reqFn) == "function" then
-        local okReq, resp = pcall(reqFn, { Url = url, Method = "GET" })
+        local okReq, resp = pcall(reqFn, {
+            Url = url,
+            Method = "GET",
+            Headers = { ["User-Agent"] = "Roblox/WinInet" },
+        })
         if okReq and type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 1000 then
             return resp.Body
         end
@@ -635,7 +812,6 @@ local function fetchCascadeHttp(url)
 end
 
 local uiOk, Cascade, cacheLoadErr, lastLoadErr = false, nil, nil, "unknown error"
-do
 -- 1. Try the pinned local cache, verifying the bytes before execution.
 local cacheOk, cacheRes = pcall(function()
     if isfile and readfile and isfile(CASCADE_CACHE) then
@@ -676,12 +852,18 @@ if not uiOk then
         end
     end
 end
+local detail = cacheLoadErr and ("cache: " .. cacheLoadErr .. " | http: " .. lastLoadErr) or lastLoadErr
+return uiOk, Cascade, detail
 end
 
-if not uiOk or type(Cascade) ~= "table" then
-    local detail = cacheLoadErr and ("cache: " .. cacheLoadErr .. " | http: " .. lastLoadErr) or lastLoadErr
-    bootNotify("RZO HUB", "Failed to load Cascade UI: " .. detail, 8)
-    return false
+local Cascade
+do
+    local uiOk, lib, cascadeLoadDetail = loadCascadeLibrary()
+    if not uiOk or type(lib) ~= "table" then
+        bootNotify("RZO HUB", "Failed to load Cascade UI: " .. tostring(cascadeLoadDetail), 8)
+        return false
+    end
+    Cascade = lib
 end
 if not Session.active then return false end
 
@@ -697,18 +879,44 @@ local function notifyUser(title, content, force)
     end)
 end
 
-local function Icon(...)
-    for _, name in ipairs({ ... }) do
-        if Cascade.Symbols and Cascade.Symbols[name] then
-            return Cascade.Symbols[name]
-        end
+local App, Window
+Session:Add(function()
+    if App then
+        if App.Destroy then App:Destroy() elseif App.__instance then App.__instance:Destroy() end
+        App = nil
     end
-    return Cascade.Symbols and Cascade.Symbols["boltFill"]
+end)
+
+local function mountScreenGui(gui, oldName)
+    if not gui then return false end
+    local function tryParent(target)
+        if not target then return false end
+        if oldName then
+            pcall(function()
+                local old = target:FindFirstChild(oldName)
+                if old and old ~= gui then old:Destroy() end
+            end)
+        end
+        local ok = pcall(function() gui.Parent = target end)
+        return ok and gui.Parent ~= nil
+    end
+    local okHui, hui = pcall(function()
+        return type(gethui) == "function" and gethui() or nil
+    end)
+    if okHui and tryParent(hui) then return true end
+    local okCore, core = pcall(function()
+        return getService("CoreGui")
+    end)
+    if okCore and tryParent(core) then return true end
+    local okPg, pg = pcall(function()
+        return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+    end)
+    if okPg and tryParent(pg) then return true end
+    return false
 end
 
--- Frosted Black Translucent Blur + Crisp White Glass Core (Cascade v1.4.0 Dark Theme tuned)
-local FrostedBlackWhiteAccent
-do
+;(function()
+    -- Frosted Black Translucent Blur + Crisp White Glass Core (Cascade v1.4.0 Dark Theme tuned)
     local WHITE_PURE   = Color3.fromHex("#FFFFFF")
     local WHITE_SOFT   = Color3.fromHex("#E4E4E7")
     local TOGGLE_ON    = Color3.fromHex("#D4D4D8")
@@ -737,13 +945,13 @@ do
         }
     end
 
-    FrostedBlackWhiteAccent = {
+    local frostedAccent = {
         _id = "FrostedMonochromeHD",
         Dark  = buildFrostedDark(),
         Light = buildFrostedDark(),
     }
     if Cascade.Accents then
-        Cascade.Accents.FrostedMonochromeHD = FrostedBlackWhiteAccent
+        Cascade.Accents.FrostedMonochromeHD = frostedAccent
     end
 
     -- Tune Cascade v1.4.0 Dark Theme translucency (frosted black glass + sharp HD white text/borders)
@@ -784,52 +992,73 @@ do
             end
         end
     end)
-end
 
--- Crisp HD Text & Glass Border Polish
-local function polishCascadeInstance(inst)
-    if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
-        inst.TextStrokeTransparency = 1
-    elseif inst:IsA("UIStroke") then
-        if inst.Thickness < 1 then
-            inst.Thickness = 1
+    -- Crisp HD Text & Glass Border Polish
+    local function polishCascadeInstance(inst)
+        if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+            inst.TextStrokeTransparency = 1
+        elseif inst:IsA("UIStroke") then
+            if inst.Thickness < 1 then
+                inst.Thickness = 1
+            end
+            pcall(function()
+                inst.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+            end)
         end
-        pcall(function()
-            inst.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-        end)
     end
-end
 
-local App, Window
-do
     local okApp, createdApp = pcall(function()
         return Cascade.New({
             Name = "RZO HUB",
             WindowPill = true,
             Theme = (Cascade.Themes and Cascade.Themes.Dark) or (Cascade.Themes and Cascade.Themes.Light),
-            Accent = FrostedBlackWhiteAccent,
+            Accent = frostedAccent,
         })
     end)
     if not okApp or type(createdApp) ~= "table" then
         error("Cascade.New failed: " .. tostring(createdApp))
     end
     App = createdApp
-end
-Session:Add(function()
-    if App then
-        if App.Destroy then App:Destroy() elseif App.__instance then App.__instance:Destroy() end
-        App = nil
+
+    local fallbackGui = nil
+    local function ensureFallbackGui()
+        if fallbackGui and fallbackGui.Parent then return fallbackGui end
+        fallbackGui = Instance.new("ScreenGui")
+        fallbackGui.Name = "RZO HUB"
+        fallbackGui.ResetOnSpawn = false
+        fallbackGui.IgnoreGuiInset = true
+        fallbackGui.DisplayOrder = 200
+        pcall(function() fallbackGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling end)
+        fallbackGui.Enabled = true
+        Session:Add(function()
+            if fallbackGui then pcall(function() fallbackGui:Destroy() end); fallbackGui = nil end
+        end)
+        mountScreenGui(fallbackGui)
+        return fallbackGui
     end
-end)
-do
+
+    local function isInstanceLike(v)
+        if typeof(v) == "Instance" then return true end
+        return type(v) == "table" and type(v.IsA) == "function" and v:IsA("Instance")
+    end
+
+    -- Recover when Cascade's utility.ProtectUI fails on blocked CoreGui without falling back to PlayerGui
     pcall(function()
         local rawApp = App.__instance
         local appInst = (type(rawApp) == "table" and rawApp.__instance) or rawApp
-        if typeof(appInst) == "Instance" and appInst.Parent == nil then
-            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
-            if pg then appInst.Parent = pg end
-        elseif type(rawApp) == "string" then
-            bootNotify("RZO HUB", "UI container mount failed: " .. rawApp, 8)
+        if isInstanceLike(appInst) then
+            if appInst.Parent == nil then
+                mountScreenGui(appInst)
+            end
+            pcall(function() appInst.Enabled = true end)
+        elseif rawApp ~= nil or type(App.Structures) == "table" then
+            local host = ensureFallbackGui()
+            App.__container = host
+            local pill = App.Structures and App.Structures.WindowPill
+            local pillInst = (type(pill) == "table" and pill.__instance) or pill
+            if isInstanceLike(pillInst) and pillInst.Parent == nil then
+                pcall(function() pillInst.Parent = host end)
+            end
         end
     end)
 
@@ -838,10 +1067,10 @@ do
         local cam = Workspace.CurrentCamera
         if cam then
             local vp = cam.ViewportSize
-            if vp.X <= 24 or vp.Y <= 24 then return end
+            if not vp or vp.X < 280 or vp.Y < 200 then return end
             WindowSize = UDim2.fromOffset(
-                math.clamp(math.floor(vp.X - 24), 1, 680),
-                math.clamp(math.floor(vp.Y - 24), 1, 460)
+                math.clamp(math.floor(vp.X - 24), 320, 680),
+                math.clamp(math.floor(vp.Y - 24), 240, 460)
             )
         end
     end)
@@ -868,20 +1097,36 @@ do
         error("App:Window failed: " .. tostring(createdWin))
     end
     Window = createdWin
-    pcall(function() Window.Maximized = false end)
-    pcall(function() Window.Minimized = false end)
+
+    -- Avoid Cascade's Minimized=false setter right after create (originalPosition2 is nil)
+    pcall(function()
+        if Window.Maximized == true then Window.Maximized = false end
+        if Window.Minimized == true then Window.Minimized = false end
+        local structs = Window.Structures
+        local body = structs and structs.Body
+        local bodyInst = (type(body) == "table" and body.__instance) or body
+        if isInstanceLike(bodyInst) then
+            bodyInst.Visible = true
+            local winFrame = bodyInst.Parent
+            if isInstanceLike(winFrame) and winFrame.Parent == nil then
+                pcall(function() winFrame.Parent = ensureFallbackGui() end)
+            end
+        end
+        local scale = structs and structs.Scale
+        if scale then pcall(function() scale.Scale = 1 end) end
+    end)
 
     pcall(function()
-        local rawRoot = App.__instance or Window.__instance
+        local rawRoot = fallbackGui or App.__instance or Window.__instance
         local rootInst = (type(rawRoot) == "table" and rawRoot.__instance) or rawRoot
-        if typeof(rootInst) == "Instance" then
+        if isInstanceLike(rootInst) then
             for _, desc in ipairs(rootInst:GetDescendants()) do
                 polishCascadeInstance(desc)
             end
             trackConn("CascadePolish", rootInst.DescendantAdded:Connect(polishCascadeInstance))
         end
     end)
-end
+end)()
 
 -- =============================================================================
 -- MODAL MOUSE UNLOCKER (ACTIVE ONLY WHILE MENU IS OPEN)
@@ -1041,38 +1286,14 @@ end)
 -- LIGHTWEIGHT MONOCHROME FLOATING TOGGLE PILL (TWEEN-DRIVEN, ZERO RENDER LOOP)
 -- =============================================================================
 local floatingGui = nil
-do
-    local okHui, hui = pcall(function()
-        return type(gethui) == "function" and gethui() or nil
-    end)
-    local okCore, core = pcall(function()
-        return getService("CoreGui")
-    end)
-    local parent = (okHui and hui) or (okCore and core) or nil
-    if parent then
-        pcall(function()
-            local old = parent:FindFirstChild("RZO_UBGFloatingPill")
-            if old then old:Destroy() end
-        end)
-    end
-
+;(function()
     floatingGui = Instance.new("ScreenGui")
     Session:Add(function() if floatingGui then floatingGui:Destroy(); floatingGui = nil end end)
     floatingGui.Name = "RZO_UBGFloatingPill"
     floatingGui.ResetOnSpawn = false
     floatingGui.DisplayOrder = 999998
     floatingGui.Enabled = Config.ShowToggleIcon
-    local okP = parent and pcall(function() floatingGui.Parent = parent end) or false
-    if not okP or not floatingGui.Parent then
-        local pGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
-        if pGui then
-            pcall(function()
-                local old = pGui:FindFirstChild("RZO_UBGFloatingPill")
-                if old then old:Destroy() end
-            end)
-            floatingGui.Parent = pGui
-        end
-    end
+    mountScreenGui(floatingGui, "RZO_UBGFloatingPill")
 
     local btn = Instance.new("ImageButton")
     btn.Name = "Toggle"
@@ -1150,13 +1371,16 @@ do
         end
     end))
     local function fitButton(position)
-        local bounds = floatingGui.AbsoluteSize
-        if bounds.X < 1 or bounds.Y < 1 then return end
+        local bounds = floatingGui and floatingGui.AbsoluteSize
+        if not bounds or bounds.X < 1 or bounds.Y < 1 then return end
+        local bSize = btn.AbsoluteSize
+        local bw = (bSize and bSize.X > 0) and bSize.X or 48
+        local bh = (bSize and bSize.Y > 0) and bSize.Y or 48
         local x = bounds.X * position.X.Scale + position.X.Offset
         local y = bounds.Y * position.Y.Scale + position.Y.Offset
         btn.Position = UDim2.fromOffset(
-            math.clamp(math.round(x), 6, math.max(6, bounds.X - btn.AbsoluteSize.X - 6)),
-            math.clamp(math.round(y), 6, math.max(6, bounds.Y - btn.AbsoluteSize.Y - 6))
+            math.clamp(math.round(x), 6, math.max(6, bounds.X - bw - 6)),
+            math.clamp(math.round(y), 6, math.max(6, bounds.Y - bh - 6))
         )
     end
     local function cancelPress()
@@ -1164,11 +1388,15 @@ do
         pressInput = nil
         playTween(scaleObj, hoverTween, { Scale = 1.0 })
     end
-    trackConn(nil, floatingGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
-        cancelPress()
-        fitButton(btn.Position)
-    end))
-    trackConn(nil, UserInputService.WindowFocusReleased:Connect(cancelPress))
+    pcall(function()
+        trackConn(nil, floatingGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+            cancelPress()
+            fitButton(btn.Position)
+        end))
+    end)
+    if UserInputService.WindowFocusReleased then
+        trackConn(nil, UserInputService.WindowFocusReleased:Connect(cancelPress))
+    end
     trackConn(nil, UserInputService.InputChanged:Connect(function(input)
         if pressInput and (input == pressInput or (pressInput.UserInputType == Enum.UserInputType.MouseButton1
             and input.UserInputType == Enum.UserInputType.MouseMovement)) then
@@ -1193,9 +1421,9 @@ do
             end
         end
     end))
-end
+end)()
 
-local function setFloatingIconVisible(visible)
+function DashState.setFloatingIconVisible(visible)
     if floatingGui then
         floatingGui.Enabled = visible and true or false
     end
@@ -1204,28 +1432,36 @@ end
 -- =============================================================================
 -- REMOTES, STATE & MOVEMENT HOOK
 -- =============================================================================
-local ReplicateTryAttack = GameDependencies.ReplicateTryAttack
-local TryPunch = GameDependencies.TryPunch
-local TryDash = GameDependencies.TryDash
-local UseSpecial = GameDependencies.UseSpecial
-local States = GameDependencies.States
+local ReplicateTryAttack, TryPunch, TryDash, UseSpecial, States
+do
+    local remotes = ReplicatedStorage:FindFirstChild("RemoteEvents")
+    local mobile = ReplicatedStorage:FindFirstChild("MobileEvents")
+    local states = Workspace:FindFirstChild("States")
+    local rta = remotes and remotes:FindFirstChild("ReplicateTryAttack")
+    local tp = mobile and mobile:FindFirstChild("TryPunch")
+    local td = mobile and mobile:FindFirstChild("TryDash")
+    local us = mobile and mobile:FindFirstChild("UseSpecial")
+    if GameDependencies.PlayerScripts and rta and tp and td and us and states then
+        ReplicateTryAttack, TryPunch, TryDash, UseSpecial, States = rta, tp, td, us, states
+    end
+end
 local myState = States and (States:FindFirstChild(LocalPlayer.Name) or States:WaitForChild(LocalPlayer.Name, 2)) or nil
 local Occupied = myState and myState:FindFirstChild("Occupied") or nil
 local PlayerData = myState and myState:FindFirstChild("PlayerData") or nil
 local CharacterData = myState and myState:FindFirstChild("CharacterData") or nil
 
-local StylesModule = {}
-local function loadStylesModule()
+DashState.stylesModule = {}
+function DashState.loadStylesModule()
     local ok, mod = pcall(function()
         local modules = ReplicatedStorage:FindFirstChild("Modules")
         local styles = modules and modules:FindFirstChild("Styles")
         return styles and require(styles) or {}
     end)
     if ok and type(mod) == "table" then
-        StylesModule = mod
+        DashState.stylesModule = mod
     end
 end
-loadStylesModule()
+DashState.loadStylesModule()
 
 -- Pre-allocated Constant Direction Vectors (Zero Runtime Allocation)
 local VEC_FORWARD  = Vector3.new(0, 0, -1)
@@ -1301,47 +1537,7 @@ local cachedAttackingObj = nil
 local cachedBlockingObj = nil
 local resetMatchVisuals = nil
 
-local BASELINE_PING_MS = 60
 local cachedPingMs = nil
-
-local STYLE_M2_OFFSET = {
-    -- Fast M2 windup styles
-    ghost = -0.05,
-    chronos = -0.05,
-    ["hands low"] = -0.05,
-    counter = -0.05,
-    bullet = -0.05,
-    surgeon = -0.04,
-    shotgun = -0.04,
-    freedom = -0.04,
-    kimura = -0.04,
-    ["long guard"] = -0.04,
-    trickster = -0.04,
-    wolf = -0.03,
-    hitman = -0.03,
-    hawk = -0.03,
-    ["white ash"] = -0.03,
-    whiteash = -0.03,
-    -- Slow / heavy M2 windup styles
-    ippo = 0.06,
-    charge = 0.07,
-    joe = 0.08,
-    deimos = 0.09,
-    turtle = 0.10,
-    slugger = 0.12,
-    hammer = 0.12,
-    smash = 0.13,
-    ["iron fist"] = 0.14,
-}
-
-local function findFirstChildByNames(parent, names)
-    if not parent then return nil end
-    for _, name in ipairs(names) do
-        local found = parent:FindFirstChild(name)
-        if found then return found end
-    end
-    return nil
-end
 
 local function refreshPingCache()
     local ok, val = pcall(function()
@@ -1685,16 +1881,8 @@ end
 -- =============================================================================
 -- 3D FLOOR RANGE RING & TELEGRAPH VISUALIZER
 -- =============================================================================
-local COLOR_RANGE_IN       = Color3.fromRGB(50, 255, 100)
-local COLOR_RANGE_OUT      = Color3.fromRGB(255, 50, 50)
-local COLOR_TELEGRAPH_M1   = Color3.fromRGB(255, 225, 50)
-local COLOR_TELEGRAPH_M2   = Color3.fromRGB(255, 145, 30)
-local COLOR_TELEGRAPH_HOLD = Color3.fromRGB(255, 255, 190)
-local COLOR_TELEGRAPH_ULT  = Color3.fromRGB(190, 70, 255)
-local COLOR_TELEGRAPH_FEINT = Color3.fromRGB(70, 170, 255)
-
-local telegraphUntil = 0
-local telegraphResetThread = nil
+DashState.telegraphUntil = 0
+DashState.telegraphResetThread = nil
 
 local function createRangeCircle()
     local circle = Instance.new("CylinderHandleAdornment")
@@ -1712,12 +1900,6 @@ local function createRangeCircle()
 end
 local rangeCircle = createRangeCircle()
 Session:Add(function() if rangeCircle then rangeCircle:Destroy(); rangeCircle = nil end end)
-
-local function getHorizontalDistance(posA, posB)
-    local dx = posA.X - posB.X
-    local dz = posA.Z - posB.Z
-    return math.sqrt(dx * dx + dz * dz)
-end
 
 -- Dynamic R6 / R15 & Ground-Raycast Y offset so floor ring sits flush on arena floor
 function DashState.syncFloorRingOffset()
@@ -1765,7 +1947,7 @@ local function updateRangeCircleColor(currentDist)
     if not rangeCircle.Visible then
         rangeCircle.Visible = true
     end
-    if os.clock() < telegraphUntil then
+    if os.clock() < (DashState.telegraphUntil or 0) then
         return
     end
     local dist = currentDist
@@ -1782,15 +1964,15 @@ local function flashAttackTelegraph(color, duration)
     if not Config.ShowRangeCircle or not Config.AttackTelegraph or not myHrp then
         return
     end
-    telegraphUntil = os.clock() + duration
+    DashState.telegraphUntil = os.clock() + duration
     rangeCircle.Visible = true
     rangeCircle.Color3 = color
-    if telegraphResetThread then
-        Session:Cancel(telegraphResetThread)
+    if DashState.telegraphResetThread then
+        Session:Cancel(DashState.telegraphResetThread)
     end
-    telegraphResetThread = Session:Delay(duration, function()
-        telegraphResetThread = nil
-        if isRunning and os.clock() >= telegraphUntil then
+    DashState.telegraphResetThread = Session:Delay(duration, function()
+        DashState.telegraphResetThread = nil
+        if isRunning and os.clock() >= (DashState.telegraphUntil or 0) then
             updateRangeCircleColor()
         end
     end)
@@ -1839,8 +2021,8 @@ end
 resetMatchVisuals = function()
     spoofToken = spoofToken + 1
     activeSpoofVector = nil
-    telegraphUntil = 0
-    if telegraphResetThread then Session:Cancel(telegraphResetThread); telegraphResetThread = nil end
+    DashState.telegraphUntil = 0
+    if DashState.telegraphResetThread then Session:Cancel(DashState.telegraphResetThread); DashState.telegraphResetThread = nil end
     if rangeCircle then rangeCircle.Visible = false; rangeCircle.Color3 = COLOR_RANGE_OUT end
 end
 
@@ -1895,11 +2077,6 @@ function DashState.reset()
     DashState.localUltActive = false
     DashState.localUltUntil = 0
 end
-
-local PASSIVE_ULT_STYLES = {
-    ["white ash"] = true,
-    whiteash = true,
-}
 
 function DashState.isEnemyPassiveUltActive(attackerChar, oppOccupied)
     if not Config.UltSafeLogic or not attackerChar then return false end
@@ -2286,7 +2463,8 @@ end
 local function updateZoom()
     if not isRunning or settingZoom then return end
     local current = LocalPlayer.CameraMaxZoomDistance
-    local desired = math.max(Config.CameraDistance, LocalPlayer.CameraMinZoomDistance)
+    local minZoom = tonumber(LocalPlayer.CameraMinZoomDistance) or 0.5
+    local desired = math.max(Config.CameraDistance, minZoom)
     if current == desired then return end
     if current ~= lastAppliedZoom then originalZoomDistance = current end
     settingZoom = true
@@ -2329,14 +2507,25 @@ end
 Session:Add(restoreCameraSettings)
 trackConn("CameraChanged", Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(applyCameraSettings))
 trackConn("ZoomLock", LocalPlayer:GetPropertyChangedSignal("CameraMaxZoomDistance"):Connect(updateZoom))
-trackConn("ZoomMinimum", LocalPlayer:GetPropertyChangedSignal("CameraMinZoomDistance"):Connect(updateZoom))
+pcall(function()
+    trackConn("ZoomMinimum", LocalPlayer:GetPropertyChangedSignal("CameraMinZoomDistance"):Connect(updateZoom))
+end)
 
 applyCameraSettings()
 
 -- =============================================================================
 -- CASCADE UI CATEGORIES, TABS & BUILDER HELPERS
 -- =============================================================================
-do
+;(function()
+local function Icon(...)
+    for _, name in ipairs({ ... }) do
+        if Cascade.Symbols and Cascade.Symbols[name] then
+            return Cascade.Symbols[name]
+        end
+    end
+    return Cascade.Symbols and Cascade.Symbols["boltFill"]
+end
+
 local UBGCategory = Cascade.Components.Section(Window, {
     Title = "UBG",
     Disclosure = false,
@@ -2506,7 +2695,7 @@ updateTelemetryUI = function()
     local ultBadge = (DashState.isUltSuppressed and DashState.isUltSuppressed()) and " [ULT SAFE]" or ""
 
     if not cachedOpponent then
-        if rangeCircle.Visible and os.clock() >= telegraphUntil then
+        if rangeCircle.Visible and os.clock() >= (DashState.telegraphUntil or 0) then
             rangeCircle.Visible = false
         end
         if not isMenuOpen then return end
@@ -2549,8 +2738,8 @@ updateTelemetryUI = function()
     local distText = roundedDist and string.format("%.1f studs (%s)%s", roundedDist, (currentDist <= Config.AutoDodgeDistance) and "IN" or "OUT", statsSuffix) or ("N/A" .. statsSuffix)
 
     local myStyleName = (PlayerData and PlayerData:FindFirstChild("Style") and PlayerData.Style.Value) or "N/A"
-    local myShort = (StylesModule[myStyleName] and StylesModule[myStyleName].ShortName) or myStyleName
-    local oppShort = (StylesModule[oppStyleName] and StylesModule[oppStyleName].ShortName) or oppStyleName
+    local myShort = (DashState.stylesModule[myStyleName] and DashState.stylesModule[myStyleName].ShortName) or myStyleName
+    local oppShort = (DashState.stylesModule[oppStyleName] and DashState.stylesModule[oppStyleName].ShortName) or oppStyleName
 
     local m2Eff = getEffectiveDelay(Config.M2Delay, true)
 
@@ -2764,7 +2953,7 @@ addButton(ConfigForm, "Load Saved Settings", "Restores configuration from RZOHub
         syncAbilityWatcher(Config.InfiniteAbility and abilTarget or nil)
         pcall(function() Window.UIBlur = Config.UIBlur end)
         pcall(function() Window.Dropshadow = Config.Dropshadow end)
-        setFloatingIconVisible(Config.ShowToggleIcon)
+        DashState.setFloatingIconVisible(Config.ShowToggleIcon)
         applyCameraSettings()
         if not Config.ShowRangeCircle then
             rangeCircle.Visible = false
@@ -2792,14 +2981,18 @@ addToggle(LifecycleForm, "Shadows Effect", "Drop shadow around the Cascade windo
 end)
 
 addToggle(LifecycleForm, "Floating Toggle Pill", "Draggable translucent black/white button on screen.", "ShowToggleIcon", function(v)
-    setFloatingIconVisible(v)
+    DashState.setFloatingIconVisible(v)
 end)
 
 local HotkeyRow = LifecycleForm:Row()
 HotkeyRow:Left():TitleStack({ Title = "Menu Toggle Key", Subtitle = "Press to show or hide the UI (default K)." })
 local pendingMenuKey = nil
-trackConn(nil, UserInputService.WindowFocusReleased:Connect(function() pendingMenuKey = nil end))
-trackConn(nil, UserInputService.TextBoxFocused:Connect(function() pendingMenuKey = nil end))
+if UserInputService.WindowFocusReleased then
+    trackConn(nil, UserInputService.WindowFocusReleased:Connect(function() pendingMenuKey = nil end))
+end
+if UserInputService.TextBoxFocused then
+    trackConn(nil, UserInputService.TextBoxFocused:Connect(function() pendingMenuKey = nil end))
+end
 local menuKeyCtrl = HotkeyRow:Right():KeybindField({
     Value = currentToggleKey,
     ValueChanged = function(control, newKey)
@@ -2839,7 +3032,7 @@ addButton(LifecycleForm, "Unload Script", "Disconnects all hooks, restores camer
     end
 end)
 end
-end
+end)()
 
 -- =============================================================================
 -- PLAYER STATE BINDER & CHARACTER WATCHERS
@@ -3431,31 +3624,21 @@ do
         trackConn("PerfectPunchTouchEnd", UserInputService.TouchEnded:Connect(releaseTouch))
     end
 
-    trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
-        isWindowFocused = false
-        DashState.pauseCombat()
-    end))
-    trackConn("CombatFocus", UserInputService.WindowFocused:Connect(function() isWindowFocused = true end))
-    trackConn("CombatTyping", UserInputService.TextBoxFocused:Connect(DashState.pauseCombat))
+    if UserInputService.WindowFocusReleased then
+        trackConn("PerfectPunchBlur", UserInputService.WindowFocusReleased:Connect(function()
+            isWindowFocused = false
+            DashState.pauseCombat()
+        end))
+    end
+    if UserInputService.WindowFocused then
+        trackConn("CombatFocus", UserInputService.WindowFocused:Connect(function() isWindowFocused = true end))
+    end
+    if UserInputService.TextBoxFocused then
+        trackConn("CombatTyping", UserInputService.TextBoxFocused:Connect(DashState.pauseCombat))
+    end
 end
 
 local MAX_FEATURE_RANGE = 15.0
-
-local IGNORED_ANIM_TOKENS = {
-    "idle", "walk", "run", "jump", "fall", "climb", "swim",
-    "dash", "dodge", "block", "guard", "stun", "hit",
-    "feint", "stance", "pose", "equip", "breath", "emote", "taunt", "stagger", "knockback", "recovery",
-}
-
-local function isIgnoredAnimName(lowerName)
-    if not lowerName or lowerName == "" then return false end
-    for _, tok in ipairs(IGNORED_ANIM_TOKENS) do
-        if string.find(lowerName, tok, 1, true) then
-            return true
-        end
-    end
-    return false
-end
 
 function DashState.isActionTrack(track)
     if not track or not track.IsPlaying then return false end
@@ -3546,66 +3729,6 @@ function DashState.classifyFeintTransition(attackerChar, isHeavy, isUltimate, op
         end
     end
     return false, false
-end
-
-local function hasHoldAttribute(obj)
-    if not obj then return false end
-    for _, attrName in ipairs({ "Charging", "HoldingHeavy", "HeavyCharge", "HoldingM2", "Charge" }) do
-        local val = obj:GetAttribute(attrName)
-        if val == true or (type(val) == "number" and val > 0) then
-            return true
-        end
-    end
-    return false
-end
-
-local function hasHoldValueChild(folder)
-    if not folder then return false end
-    for _, child in ipairs(folder:GetChildren()) do
-        local lname = child.Name:lower()
-        if string.find(lname, "charg", 1, true) or string.find(lname, "hold", 1, true) then
-            if child:IsA("BoolValue") and child.Value == true then
-                return true
-            elseif (child:IsA("NumberValue") or child:IsA("IntValue")) and child.Value > 0 then
-                return true
-            end
-        end
-    end
-    return false
-end
-
-local function isOpponentHoldingHeavy(attackerChar, oppState, oppOccupied, oppAnimator)
-    if hasHoldAttribute(attackerChar) or hasHoldAttribute(oppState) or hasHoldAttribute(oppOccupied) then
-        return true
-    end
-    if hasHoldValueChild(oppOccupied) or hasHoldValueChild(oppState) then
-        return true
-    end
-    if oppAnimator then
-        for _, track in ipairs(oppAnimator:GetPlayingAnimationTracks()) do
-            if track.IsPlaying then
-                local tName = track.Name and track.Name:lower() or ""
-                if string.find(tName, "charg", 1, true) or string.find(tName, "hold", 1, true) then
-                    return true
-                end
-                if not isIgnoredAnimName(tName) and track.Speed <= 0.22 and (track.Speed <= 0.05 or track.TimePosition >= 0.04) then
-                    return true
-                end
-            end
-        end
-    end
-    return false
-end
-
-local function isOpponentInterrupted(oppOccupied)
-    if not oppOccupied then return false end
-    local stunned = oppOccupied:FindFirstChild("Stunned")
-    local ragdoll = oppOccupied:FindFirstChild("Ragdolled")
-    local dashing = oppOccupied:FindFirstChild("Dashing")
-    if (stunned and stunned.Value == true) or (ragdoll and ragdoll.Value == true) or (dashing and dashing.Value == true) then
-        return true
-    end
-    return false
 end
 
 local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq, retryUntil)
@@ -4139,7 +4262,7 @@ if not ReplicateTryAttack or not TryPunch or not TryDash or not UseSpecial or no
                 TryDash = deps.TryDash
                 UseSpecial = deps.UseSpecial
                 States = deps.States
-                loadStylesModule()
+                DashState.loadStylesModule()
                 installMoveVectorHook()
                 bindStatesFolder()
                 bindAttackListener()
@@ -4177,8 +4300,8 @@ pcall(function()
     end
 end)
 
-if not configLoaded and configLoadStatus ~= "missing" then
-    notifyUser("Config Not Loaded", tostring(configLoadDetail), true)
+if not configLoaded and DashState.configLoadStatus ~= "missing" then
+    notifyUser("Config Not Loaded", tostring(DashState.configLoadDetail), true)
 end
 notifyUser("RZO HUB", "Frosted Dark HD ready.")
 return true
