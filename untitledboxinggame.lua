@@ -160,10 +160,23 @@ local function findFirstChildByNames(parent, names)
     return nil
 end
 
-local function getHorizontalDistance(posA, posB)
-    local dx = posA.X - posB.X
-    local dz = posA.Z - posB.Z
-    return math.sqrt(dx * dx + dz * dz)
+-- Oriented Horizontal Box (Square) distance: Chebyshev L-infinity in character-local XZ space.
+-- Matches the 3D floor square 1:1 so enemies on our left/right sides & corners are detected accurately.
+local function getHorizontalDistance(posA, posB, refCFrame)
+    local dx = posB.X - posA.X
+    local dz = posB.Z - posA.Z
+    if refCFrame and refCFrame.RightVector and refCFrame.LookVector then
+        local r = refCFrame.RightVector
+        local l = refCFrame.LookVector
+        local rMag = math.sqrt(r.X * r.X + r.Z * r.Z)
+        local lMag = math.sqrt(l.X * l.X + l.Z * l.Z)
+        if rMag >= 0.05 and lMag >= 0.05 then
+            local localX = math.abs((dx * r.X + dz * r.Z) / rMag)
+            local localZ = math.abs((dx * l.X + dz * l.Z) / lMag)
+            return math.max(localX, localZ)
+        end
+    end
+    return math.max(math.abs(dx), math.abs(dz))
 end
 
 local function isIgnoredAnimName(lowerName)
@@ -413,6 +426,10 @@ local DashState = {
     oppAttackDroppedClk = 0,
     oppMonitorScope = nil,
     oppMonitorChar = nil,
+    pendingDodge = nil,
+    pendingFeintCounter = nil,
+    rangeBoxEdges = {},
+    rangeBoxYOff = -2.8,
     -- Local hitstun / health drop tracking
     hitstunObj = nil,
     localStunActive = false,
@@ -444,6 +461,9 @@ local DashState = {
     m1ActiveGamepads = {},
     m1HookedButtons = setmetatable({}, { __mode = "k" }),
     -- Timing constants stored here to keep initialize() register count well below 200
+    DODGE_STUN_GRACE_SEC = 0.20,
+    DODGE_STUN_POLL_SEC = 0.02,
+    FEINT_STUN_GRACE_SEC = 0.18,
     POST_FEINT_LOCKOUT_SEC = 0.34,
     FEINT_COUNTER_GAP_SEC = 0.25,
     FEINT_M1_LOCKOUT_SEC = 0.10,
@@ -544,6 +564,9 @@ local function cancelPendingDodge()
     if activeDodgeThread then
         Session:Cancel(activeDodgeThread)
         activeDodgeThread = nil
+    end
+    if DashState then
+        DashState.pendingDodge = nil
     end
     cleanupHeavyAnimConn()
 end
@@ -1721,6 +1744,7 @@ end
 
 function DashState.pauseCombat()
     cancelPendingDodge()
+    DashState.pendingFeintCounter = nil
     stopPerfectPunchChain()
     isHoldingM2 = false
     activeSpoofVector = nil
@@ -1862,6 +1886,7 @@ local function refreshOpponentCache()
     if locked and not locked.Parent then locked = nil end
     if locked ~= cachedOpponent then
         cancelPendingDodge()
+        if DashState then DashState.pendingFeintCounter = nil end
         stopPerfectPunchChain()
         activeSpoofVector = nil
         cachedOppStyleLower = ""
@@ -1885,29 +1910,135 @@ local function refreshOpponentCache()
 end
 
 -- =============================================================================
--- 3D FLOOR RANGE RING & TELEGRAPH VISUALIZER
+-- 3D FLOOR RANGE BOX (SQUARE) & TELEGRAPH VISUALIZER
 -- =============================================================================
 DashState.telegraphUntil = 0
 DashState.telegraphResetThread = nil
 
+local BOX_BORDER_THICK = 0.24
+local BOX_BORDER_HEIGHT = 0.06
+
 local function createRangeCircle()
-    local circle = Instance.new("CylinderHandleAdornment")
-    circle.Name = "RZORangeIndicator"
-    circle.Height = 0.05
-    circle.Radius = Config.AutoDodgeDistance
-    circle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
-    circle.Color3 = COLOR_RANGE_OUT
-    circle.Transparency = 0.35
-    circle.CFrame = CFrame.new(0, -2.8, 0) * CFrame.Angles(math.rad(90), 0, 0)
-    circle.AlwaysOnTop = true
-    circle.ZIndex = 5
-    circle.Visible = false
-    return circle
+    local edge = Instance.new("BoxHandleAdornment")
+    edge.Name = "RZORangeIndicator"
+    local half = Config.AutoDodgeDistance
+    if Vector3 then
+        edge.Size = Vector3.new(half * 2 + 0.24, 0.06, 0.24)
+    end
+    edge.Color3 = COLOR_RANGE_OUT
+    edge.Transparency = 0.35
+    edge.CFrame = CFrame.new(0, -2.8, -half)
+    edge.AlwaysOnTop = true
+    edge.ZIndex = 5
+    edge.Visible = false
+    return edge
 end
 local rangeCircle = createRangeCircle()
-Session:Add(function() if rangeCircle then rangeCircle:Destroy(); rangeCircle = nil end end)
 
--- Dynamic R6 / R15 & Ground-Raycast Y offset so floor ring sits flush on arena floor
+function DashState.destroyRangeBoxExtras()
+    if not DashState.rangeBoxEdges then return end
+    for i, edge in pairs(DashState.rangeBoxEdges) do
+        pcall(function() edge:Destroy() end)
+        DashState.rangeBoxEdges[i] = nil
+    end
+end
+
+function DashState.ensureRangeBoxEdges()
+    if not DashState.rangeBoxEdges then DashState.rangeBoxEdges = {} end
+    for i = 1, 3 do
+        local edge = DashState.rangeBoxEdges[i]
+        if not edge or not edge.Parent then
+            if edge then pcall(function() edge:Destroy() end) end
+            local ok, created = pcall(function()
+                local b = Instance.new("BoxHandleAdornment")
+                b.Name = "RZORangeBoxEdge_" .. tostring(i)
+                b.Color3 = rangeCircle and rangeCircle.Color3 or COLOR_RANGE_OUT
+                b.Transparency = 0.35
+                b.AlwaysOnTop = true
+                b.ZIndex = 5
+                b.Visible = rangeCircle and rangeCircle.Visible or false
+                return b
+            end)
+            if ok and created then
+                DashState.rangeBoxEdges[i] = created
+            end
+        end
+    end
+end
+
+function DashState.syncRangeBox(yOffOverride)
+    if not rangeCircle then return end
+    if type(yOffOverride) == "number" then
+        DashState.rangeBoxYOff = yOffOverride
+    end
+    local yOff = DashState.rangeBoxYOff or -2.8
+    local half = Config.AutoDodgeDistance
+    local span = half * 2
+    pcall(function()
+        if Vector3 then
+            rangeCircle.Size = Vector3.new(span + BOX_BORDER_THICK, BOX_BORDER_HEIGHT, BOX_BORDER_THICK)
+        end
+        rangeCircle.CFrame = CFrame.new(0, yOff, -half)
+        if myHrp and myHrp.Parent then
+            DashState.ensureRangeBoxEdges()
+            local south = DashState.rangeBoxEdges[1]
+            local west  = DashState.rangeBoxEdges[2]
+            local east  = DashState.rangeBoxEdges[3]
+            if south then
+                if Vector3 then south.Size = Vector3.new(span + BOX_BORDER_THICK, BOX_BORDER_HEIGHT, BOX_BORDER_THICK) end
+                south.CFrame = CFrame.new(0, yOff, half)
+                south.Adornee = myHrp
+                south.Parent = myHrp
+            end
+            if west then
+                if Vector3 then west.Size = Vector3.new(BOX_BORDER_THICK, BOX_BORDER_HEIGHT, span) end
+                west.CFrame = CFrame.new(-half, yOff, 0)
+                west.Adornee = myHrp
+                west.Parent = myHrp
+            end
+            if east then
+                if Vector3 then east.Size = Vector3.new(BOX_BORDER_THICK, BOX_BORDER_HEIGHT, span) end
+                east.CFrame = CFrame.new(half, yOff, 0)
+                east.Adornee = myHrp
+                east.Parent = myHrp
+            end
+        end
+    end)
+end
+
+function DashState.setRangeBoxVisible(visible)
+    local vis = visible and true or false
+    if rangeCircle and rangeCircle.Visible ~= vis then
+        rangeCircle.Visible = vis
+    end
+    if DashState.rangeBoxEdges then
+        for _, edge in pairs(DashState.rangeBoxEdges) do
+            pcall(function()
+                if edge.Visible ~= vis then edge.Visible = vis end
+            end)
+        end
+    end
+end
+
+function DashState.setRangeBoxColor(color)
+    if rangeCircle and rangeCircle.Color3 ~= color then
+        rangeCircle.Color3 = color
+    end
+    if DashState.rangeBoxEdges then
+        for _, edge in pairs(DashState.rangeBoxEdges) do
+            pcall(function()
+                if edge.Color3 ~= color then edge.Color3 = color end
+            end)
+        end
+    end
+end
+
+Session:Add(function()
+    DashState.destroyRangeBoxExtras()
+    if rangeCircle then rangeCircle:Destroy(); rangeCircle = nil end
+end)
+
+-- Dynamic R6 / R15 & Ground-Raycast Y offset so the 3D floor box sits flush on arena floor
 function DashState.syncFloorRingOffset()
     if not rangeCircle or not myHrp or not myHrp.Parent then return end
     pcall(function()
@@ -1936,34 +2067,28 @@ function DashState.syncFloorRingOffset()
                 end
             end
         end
-        rangeCircle.CFrame = CFrame.new(0, yOff, 0) * CFrame.Angles(math.rad(90), 0, 0)
+        DashState.syncRangeBox(yOff)
     end)
 end
 
 local function updateRangeCircleColor(currentDist)
     if not Config.ShowRangeCircle or not myHrp or not cachedOpponent then
-        if rangeCircle.Visible then
-            rangeCircle.Visible = false
-        end
+        DashState.setRangeBoxVisible(false)
         return
     end
     if DashState and DashState.syncFloorRingOffset then
         DashState.syncFloorRingOffset()
     end
-    if not rangeCircle.Visible then
-        rangeCircle.Visible = true
-    end
+    DashState.setRangeBoxVisible(true)
     if os.clock() < (DashState.telegraphUntil or 0) then
         return
     end
     local dist = currentDist
     if dist == nil and cachedOppHrp and cachedOppHrp.Parent then
-        dist = getHorizontalDistance(myHrp.Position, cachedOppHrp.Position)
+        dist = getHorizontalDistance(myHrp.Position, cachedOppHrp.Position, myHrp.CFrame)
     end
     local targetColor = (dist and dist <= Config.AutoDodgeDistance) and COLOR_RANGE_IN or COLOR_RANGE_OUT
-    if rangeCircle.Color3 ~= targetColor then
-        rangeCircle.Color3 = targetColor
-    end
+    DashState.setRangeBoxColor(targetColor)
 end
 
 local function flashAttackTelegraph(color, duration)
@@ -1971,8 +2096,8 @@ local function flashAttackTelegraph(color, duration)
         return
     end
     DashState.telegraphUntil = os.clock() + duration
-    rangeCircle.Visible = true
-    rangeCircle.Color3 = color
+    DashState.setRangeBoxVisible(true)
+    DashState.setRangeBoxColor(color)
     if DashState.telegraphResetThread then
         Session:Cancel(DashState.telegraphResetThread)
     end
@@ -1987,13 +2112,20 @@ end
 local function setupRangeCircleAdornee()
     if not myHrp or not myHrp.Parent then return end
     local function attach()
-        rangeCircle.Radius = Config.AutoDodgeDistance
-        rangeCircle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
+        local half = Config.AutoDodgeDistance
+        if Vector3 then
+            rangeCircle.Size = Vector3.new(half * 2 + 0.24, 0.06, 0.24)
+        end
+        rangeCircle.CFrame = CFrame.new(0, (DashState and DashState.rangeBoxYOff) or -2.8, -half)
         rangeCircle.Adornee = myHrp
         rangeCircle.Parent = myHrp
+        if DashState and DashState.syncRangeBox then
+            DashState.syncRangeBox()
+        end
     end
     if not pcall(attach) then
         -- Destroyed children cannot be reparented after their character is removed.
+        if DashState and DashState.destroyRangeBoxExtras then DashState.destroyRangeBoxExtras() end
         pcall(function() rangeCircle:Destroy() end)
         rangeCircle = createRangeCircle()
         attach()
@@ -2029,7 +2161,13 @@ resetMatchVisuals = function()
     activeSpoofVector = nil
     DashState.telegraphUntil = 0
     if DashState.telegraphResetThread then Session:Cancel(DashState.telegraphResetThread); DashState.telegraphResetThread = nil end
-    if rangeCircle then rangeCircle.Visible = false; rangeCircle.Color3 = COLOR_RANGE_OUT end
+    if DashState and DashState.setRangeBoxVisible then
+        DashState.setRangeBoxVisible(false)
+        DashState.setRangeBoxColor(COLOR_RANGE_OUT)
+    elseif rangeCircle then
+        rangeCircle.Visible = false
+        rangeCircle.Color3 = COLOR_RANGE_OUT
+    end
 end
 
 function DashState.detectAttackHand(oppChar): string?
@@ -2064,6 +2202,8 @@ end
 
 function DashState.reset()
     if DashState.bindOpponentMonitor then DashState.bindOpponentMonitor(nil) end
+    DashState.pendingDodge = nil
+    DashState.pendingFeintCounter = nil
     DashState.lastDashClk = 0
     DashState.lastHitClk = 0
     DashState.lastFeintClk = 0
@@ -2165,9 +2305,24 @@ function DashState.onLocalHit()
     DashState.lastHitClk = os.clock()
     DashState.lastAtkLanded = true
     DashState.oppAttackDroppedClk = 0
+    DashState.pendingFeintCounter = nil
     DashState.attackSeq = (DashState.attackSeq or 0) + 1
     cancelPendingDodge()
     if stopPerfectPunchChain then stopPerfectPunchChain() end
+end
+
+function DashState.onLateHealthDrop()
+    local now = os.clock()
+    -- If a brand-new attack just began winding up (<0.16s Heavy / <0.08s Light), HealthChanged is
+    -- late damage replication from the PREVIOUS hit; do not cancel the new Heavy dodge or feint tracking.
+    if DashState.lastAtkChar and DashState.lastAtkChar == cachedOpponent and not DashState.lastAtkLanded then
+        local windupAge = now - (DashState.lastAtkClk or 0)
+        local minImpact = (DashState.lastAtkHeavy == true) and 0.16 or 0.08
+        if windupAge >= 0 and windupAge < minImpact then
+            return
+        end
+    end
+    DashState.onLocalHit()
 end
 
 function DashState.onLocalStun()
@@ -2176,7 +2331,13 @@ function DashState.onLocalStun()
         or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
     local wasActive = DashState.localStunActive
     DashState.localStunActive = active and true or false
-    if active and not wasActive then DashState.onLocalHit() end
+    if active and not wasActive then
+        DashState.onLocalHit()
+    elseif not active and wasActive then
+        if DashState.flushPendingCombatOnReady then
+            DashState.flushPendingCombatOnReady()
+        end
+    end
 end
 
 function DashState.bindCharHealth(char)
@@ -2216,7 +2377,11 @@ function DashState.bindCharHealth(char)
             local prev = DashState.lastHealth
             DashState.lastHealth = num
             if prev and num < (prev - 0.1) then
-                DashState.onLocalHit()
+                if DashState.onLateHealthDrop then
+                    DashState.onLateHealthDrop()
+                else
+                    DashState.onLocalHit()
+                end
             end
         end)
         DashState.healthConn = conn
@@ -2286,40 +2451,63 @@ local function setPropertyLock(instance, value)
 end
 Session:Add(clearPropertyLocks)
 
--- Edge-Triggered Ability Energy Refill (idle at max; recovers cleanly after ability use or hitstun)
-local ABILITY_REFILL_AFTER_HIT_SEC = 0.20
+-- Edge-Triggered Ability Energy Refill (one-shot event-driven, zero polling loop, hard anti-bounce stop)
+local ABILITY_REFILL_AFTER_HIT_SEC = 0.15
 local AbilityState = {
     watchInst = nil,
     changedConn = nil,
     destroyConn = nil,
     refillThread = nil,
+    pendingFireAt = 0,
     selfWrite = false,
     lastVal = nil,
     maxCap = nil,
     lastRefillClk = 0,
     bounceCount = 0,
-    AFTER_USE_SEC = 0.40,
-    AFTER_DRAIN_SEC = 0.50,
-    BOUNCE_WINDOW_SEC = 0.25,
+    loopStopped = false,
+    AFTER_USE_SEC = 0.25,
+    AFTER_DRAIN_SEC = 0.35,
+    BOUNCE_WINDOW_SEC = 0.30,
+    MAX_BOUNCE_RETRIES = 1,
 }
 
 local function getAbilityMaxCap(inst)
-    local maxObj = CharacterData and findFirstChildByNames(CharacterData, { "MaxAbilityEnergy", "MaxSpecial", "MaxAbility" })
+    local maxObj = (CharacterData and findFirstChildByNames(CharacterData, { "MaxAbilityEnergy", "MaxSpecial", "MaxAbility", "MaxFocus" }))
+        or (Occupied and findFirstChildByNames(Occupied, { "MaxAbilityEnergy", "MaxSpecial", "MaxAbility", "MaxFocus" }))
     local maxVal = maxObj and tonumber(maxObj.Value)
-    if maxVal and maxVal > 0 then
+    if maxVal and maxVal > 0 and maxVal < math.huge then
+        if AbilityState.watchInst == inst then AbilityState.maxCap = maxVal end
         return maxVal
     end
-    if AbilityState.watchInst == inst and AbilityState.maxCap then
-        return AbilityState.maxCap
+    if inst and type(inst.GetAttribute) == "function" then
+        local attrMax = tonumber(inst:GetAttribute("Max") or inst:GetAttribute("MaxValue"))
+        if attrMax and attrMax > 0 and attrMax < math.huge then
+            if AbilityState.watchInst == inst then AbilityState.maxCap = attrMax end
+            return attrMax
+        end
     end
     local cur = inst and tonumber(inst.Value)
-    if cur and cur > 0 and cur <= 1.05 then
+    if cur and (cur ~= cur or math.abs(cur) == math.huge) then cur = nil end
+    if AbilityState.watchInst == inst and AbilityState.maxCap then
+        -- Auto-upgrade scale if a 0..100 bar was first observed at <= 1.0 and later climbed above 1.05
+        if cur and cur > AbilityState.maxCap then
+            AbilityState.maxCap = (cur <= 100) and 100 or cur
+        elseif AbilityState.maxCap == 1.0 and cur and cur > 1.05 then
+            AbilityState.maxCap = 100
+        end
+        return AbilityState.maxCap
+    end
+    if cur and cur > 0 and cur <= 1.0 then
         return 1.0
+    end
+    if cur and cur > 100 then
+        return cur
     end
     return 100
 end
 
 local function cancelAbilityRefillTimer()
+    AbilityState.pendingFireAt = 0
     if AbilityState.refillThread then
         Session:Cancel(AbilityState.refillThread)
         AbilityState.refillThread = nil
@@ -2341,18 +2529,21 @@ local function cleanupAbilityWatcher()
     AbilityState.lastVal = nil
     AbilityState.maxCap = nil
     AbilityState.bounceCount = 0
+    AbilityState.loopStopped = false
 end
 
 local function refillAbilityOnce(inst)
     AbilityState.refillThread = nil
+    AbilityState.pendingFireAt = 0
     if not isRunning or not Config.InfiniteAbility then return end
     if not inst or not inst.Parent or inst ~= AbilityState.watchInst then return end
 
     local cap = getAbilityMaxCap(inst)
     local cur = tonumber(inst.Value)
-    if cur and cur >= cap then
+    if cur and cur == cur and cur >= cap then
         AbilityState.lastVal = cur
         AbilityState.bounceCount = 0
+        AbilityState.loopStopped = false
         return
     end
 
@@ -2368,11 +2559,16 @@ end
 local function scheduleAbilityRefill(abilityObj, delaySec, replaceExisting)
     if not isRunning or not Config.InfiniteAbility then return end
     if not abilityObj or not abilityObj.Parent or abilityObj ~= AbilityState.watchInst then return end
+    local now = os.clock()
+    local targetAt = now + delaySec
     if AbilityState.refillThread then
-        if not replaceExisting then return end
+        if not replaceExisting or (AbilityState.pendingFireAt > now and targetAt >= AbilityState.pendingFireAt) then
+            return
+        end
         Session:Cancel(AbilityState.refillThread)
         AbilityState.refillThread = nil
     end
+    AbilityState.pendingFireAt = targetAt
     AbilityState.refillThread = Session:Delay(delaySec, refillAbilityOnce, abilityObj)
 end
 
@@ -2383,7 +2579,7 @@ local function syncAbilityWatcher(abilityObj)
     end
     local cap = getAbilityMaxCap(abilityObj)
     if AbilityState.watchInst == abilityObj and AbilityState.changedConn then
-        if (tonumber(abilityObj.Value) or cap) < cap then
+        if not AbilityState.loopStopped and (tonumber(abilityObj.Value) or cap) < cap then
             scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
         end
         return
@@ -2403,32 +2599,48 @@ local function syncAbilityWatcher(abilityObj)
         if not isRunning or not Config.InfiniteAbility or AbilityState.watchInst ~= abilityObj then return end
 
         local newNum = tonumber(rawVal)
-        if not newNum then return end
+        if not newNum or newNum ~= newNum or math.abs(newNum) == math.huge then return end
 
+        local prevCap = AbilityState.maxCap
         local targetCap = getAbilityMaxCap(abilityObj)
         local prev = AbilityState.lastVal or newNum
         AbilityState.lastVal = newNum
 
         if newNum >= targetCap then
             AbilityState.bounceCount = 0
+            AbilityState.loopStopped = false
             cancelAbilityRefillTimer()
             return
         end
 
         local now = os.clock()
+        -- Hard anti-loop breaker: if the game/server reverts our write repeatedly, stop immediately instead of looping
         if (now - AbilityState.lastRefillClk) < AbilityState.BOUNCE_WINDOW_SEC then
             AbilityState.bounceCount = AbilityState.bounceCount + 1
-            local bounceDelay = (AbilityState.bounceCount >= 3) and 0.65 or 0.30
-            scheduleAbilityRefill(abilityObj, bounceDelay, false)
+            if AbilityState.bounceCount > AbilityState.MAX_BOUNCE_RETRIES then
+                AbilityState.loopStopped = true
+                cancelAbilityRefillTimer()
+                return
+            end
+            scheduleAbilityRefill(abilityObj, 0.35, false)
+            return
+        end
+
+        -- While paused by the anti-loop breaker, stay completely quiet until energy reaches 0 (ability finished)
+        if AbilityState.loopStopped then
+            if newNum <= 0 then
+                AbilityState.loopStopped = false
+                AbilityState.bounceCount = 0
+                scheduleAbilityRefill(abilityObj, AbilityState.AFTER_USE_SEC, true)
+            end
             return
         end
 
         AbilityState.bounceCount = 0
-        if newNum < prev then
-            local settleDelay = (newNum <= 0) and AbilityState.AFTER_USE_SEC or AbilityState.AFTER_DRAIN_SEC
-            scheduleAbilityRefill(abilityObj, settleDelay, true)
-        else
-            scheduleAbilityRefill(abilityObj, ABILITY_REFILL_AFTER_HIT_SEC, false)
+        if newNum <= 0 or (prevCap and targetCap > prevCap) then
+            scheduleAbilityRefill(abilityObj, AbilityState.AFTER_USE_SEC, true)
+        elseif newNum < prev then
+            scheduleAbilityRefill(abilityObj, AbilityState.AFTER_DRAIN_SEC, false)
         end
     end)
 
@@ -2706,7 +2918,7 @@ updateTelemetryUI = function()
 
     if not cachedOpponent then
         if rangeCircle.Visible and os.clock() >= (DashState.telegraphUntil or 0) then
-            rangeCircle.Visible = false
+            DashState.setRangeBoxVisible(false)
         end
         if not isMenuOpen then return end
 
@@ -2731,7 +2943,7 @@ updateTelemetryUI = function()
         cachedOppHrp = cachedOpponent:FindFirstChild("HumanoidRootPart")
     end
 
-    local currentDist = (cachedOppHrp and myHrp) and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position) or nil
+    local currentDist = (cachedOppHrp and myHrp) and getHorizontalDistance(myHrp.Position, cachedOppHrp.Position, myHrp.CFrame) or nil
     updateRangeCircleColor(currentDist)
     local oppStyleName = syncOpponentStyle()
     if not isMenuOpen then return end
@@ -2785,16 +2997,15 @@ addToggle(CombatForm, "Smart Stamina Guard", "Skips Auto Dodge when stamina drop
 addSlider(CombatForm, "Min Dodge Stamina", "Minimum stamina % required for Auto Dodge.", 0, 50, 1, "%.0f%%", "MinStaminaToDodge")
 
 local RangeForm = CombatTab:PageSection({
-    Title = "Activation Range",
-    Subtitle = "Unified radius shared across Auto Dodge, Anti-Feint, Counter M2 & floor ring.",
+    Title = "Activation Range (Square Box)",
+    Subtitle = "Unified square box shared across Auto Dodge, Anti-Feint, Counter M2 & 3D floor box.",
 }):Form()
 
-addToggle(RangeForm, "Enforce Distance Gate", "Only trigger combat modules inside configured combat range.", "EnforceDistance")
-addSlider(RangeForm, "Combat Range (Dodge / Feint / Counter)", "Unified stud radius for Auto Dodge, Anti-Feint, Auto Counter M2 & floor ring.", 1.0, 15.0, 0.1, "%.1f", "AutoDodgeDistance", function(v)
+addToggle(RangeForm, "Enforce Distance Gate", "Only trigger combat modules inside configured square box range.", "EnforceDistance")
+addSlider(RangeForm, "Combat Box Range (Dodge / Feint / Counter)", "Half-size of square detection box (front, back & sides).", 1.0, 15.0, 0.1, "%.1f", "AutoDodgeDistance", function(v)
     Config.AntiFeintDistance = v
     Config.AutoCounterDistance = v
-    rangeCircle.Radius = v
-    rangeCircle.InnerRadius = math.max(0.1, v - 0.25)
+    DashState.syncRangeBox()
     updateRangeCircleColor()
 end)
 end
@@ -2837,8 +3048,7 @@ local function applyCombatPreset(label, m1, m2, heavyRel, ult, combatDist)
     Config.AntiFeintDistance = combatDist
     Config.AutoCounterDistance = combatDist
     Config.EnforceDistance = true
-    rangeCircle.Radius = combatDist
-    rangeCircle.InnerRadius = math.max(0.1, combatDist - 0.25)
+    DashState.syncRangeBox()
 
     ControlSyncList.M1Delay.Set(m1)
     ControlSyncList.M2Delay.Set(m2)
@@ -2865,17 +3075,17 @@ end)
 end
 
 -- =============================================================================
--- TAB 3: VISUALS (FLOOR RING & CAMERA CONTROLS)
+-- TAB 3: VISUALS (3D FLOOR BOX & CAMERA CONTROLS)
 -- =============================================================================
 do
 local RingForm = VisualsTab:PageSection({
-    Title = "3D Range Visualizer",
-    Subtitle = "Floor distance indicator and color-coded attack telegraphs.",
+    Title = "3D Box Range Visualizer",
+    Subtitle = "Square floor box indicator (accurate sides & corners) + attack telegraphs.",
 }):Form()
 
-addToggle(RingForm, "Show Floor Range Circle", "Red = Outside Auto Dodge range, Green = Inside range.", "ShowRangeCircle", function(v)
+addToggle(RingForm, "Show Floor Range Box", "Red = Outside combat box, Green = Inside combat box.", "ShowRangeCircle", function(v)
     if not v then
-        rangeCircle.Visible = false
+        DashState.setRangeBoxVisible(false)
     else
         updateRangeCircleColor()
     end
@@ -2916,9 +3126,10 @@ addToggle(BlatantForm, "Ghost Ability Counter", "Fires Ghost special push automa
     end
 end)
 
-addToggle(BlatantForm, "Infinite Ability Energy", "Refills AbilityEnergy to 100% once after each ability use (no lock).", "InfiniteAbility", function(v)
-    local abilityObj = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
-        or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+addToggle(BlatantForm, "Infinite Ability Energy", "Recovers AbilityEnergy back to max after each ability use or drain.", "InfiniteAbility", function(v)
+    local abilityObj = findFirstChildByNames(CharacterData, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter", "Ability", "Special" })
+        or findFirstChildByNames(Occupied, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter" })
+        or findFirstChildByNames(myState, { "AbilityEnergy" })
     syncAbilityWatcher(v and abilityObj or nil)
 end)
 
@@ -2946,8 +3157,7 @@ end)
 addButton(ConfigForm, "Load Saved Settings", "Restores configuration from RZOHub/ubg_config.json.", "Load", function()
     local ok, status, failure = loadConfigFromDisk()
     if ok then
-        rangeCircle.Radius = Config.AutoDodgeDistance
-        rangeCircle.InnerRadius = math.max(0.1, Config.AutoDodgeDistance - 0.25)
+        DashState.syncRangeBox()
         for key, handle in pairs(ControlSyncList) do
             if Config[key] ~= nil and handle and handle.Set then
                 handle.Set(Config[key])
@@ -2958,15 +3168,16 @@ addButton(ConfigForm, "Load Saved Settings", "Restores configuration from RZOHub
             if Config.NoReverseInputs then lockValue = false end
             setPropertyLock(Occupied.ReverseInputs, lockValue)
         end
-        local abilTarget = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
-            or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+        local abilTarget = findFirstChildByNames(CharacterData, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter", "Ability", "Special" })
+            or findFirstChildByNames(Occupied, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter" })
+            or findFirstChildByNames(myState, { "AbilityEnergy" })
         syncAbilityWatcher(Config.InfiniteAbility and abilTarget or nil)
         pcall(function() Window.UIBlur = Config.UIBlur end)
         pcall(function() Window.Dropshadow = Config.Dropshadow end)
         DashState.setFloatingIconVisible(Config.ShowToggleIcon)
         applyCameraSettings()
         if not Config.ShowRangeCircle then
-            rangeCircle.Visible = false
+            DashState.setRangeBoxVisible(false)
         else
             updateRangeCircleColor()
         end
@@ -3154,17 +3365,37 @@ local function bindPlayerState(stateFolder)
                     values:Connect(cachedDashingObj.Changed, function(dashing)
                         if dashing == true and DashState then
                             DashState.localUltActive = false
+                        elseif dashing ~= true and DashState and DashState.flushPendingCombatOnReady then
+                            DashState.flushPendingCombatOnReady()
                         end
                     end)
                 end
                 if DashState and DashState.hitstunObj then
                     values:Connect(DashState.hitstunObj.Changed, function(inHitstun)
                         DashState.onLocalStun()
+                        if inHitstun ~= true and Config.InfiniteAbility then
+                            local abilInst = AbilityState and AbilityState.watchInst
+                            if abilInst and abilInst.Parent then
+                                local cap = getAbilityMaxCap(abilInst)
+                                if (tonumber(abilInst.Value) or cap) < cap then
+                                    scheduleAbilityRefill(abilInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
+                                end
+                            end
+                        end
                     end)
                 end
                 if cachedRagdollObj then
                     values:Connect(cachedRagdollObj.Changed, function(ragdolled)
                         DashState.onLocalStun()
+                        if ragdolled ~= true and Config.InfiniteAbility then
+                            local abilInst = AbilityState and AbilityState.watchInst
+                            if abilInst and abilInst.Parent then
+                                local cap = getAbilityMaxCap(abilInst)
+                                if (tonumber(abilInst.Value) or cap) < cap then
+                                    scheduleAbilityRefill(abilInst, ABILITY_REFILL_AFTER_HIT_SEC, false)
+                                end
+                            end
+                        end
                     end)
                 end
                 if cachedAttackingObj then
@@ -3186,8 +3417,9 @@ local function bindPlayerState(stateFolder)
                 end
             end
             if DashState and DashState.onLocalStun then DashState.onLocalStun() end
-            local abilityObj = (CharacterData and CharacterData:FindFirstChild("AbilityEnergy"))
-                or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+            local abilityObj = findFirstChildByNames(CharacterData, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter", "Ability", "Special" })
+                or findFirstChildByNames(Occupied, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter" })
+                or findFirstChildByNames(myState, { "AbilityEnergy" })
             syncAbilityWatcher(Config.InfiniteAbility and abilityObj or nil)
             refreshOpponentCache()
         end
@@ -3203,11 +3435,12 @@ local function bindPlayerState(stateFolder)
         dropStateScope("CharacterData")
         CharacterData = folder
         local function reconcileValues()
-            cleanupAbilityWatcher()
             cachedStaminaObj, cachedBlockObj = nil, nil
             cachedStaminaObj = folder and findFirstChildByNames(folder, {"Stamina", "CurrentStamina", "Energy"})
             cachedBlockObj = folder and findFirstChildByNames(folder, {"BlockHealth", "Guard", "Block", "Shield"})
-            local abilObj = (folder and folder:FindFirstChild("AbilityEnergy")) or (Occupied and Occupied:FindFirstChild("AbilityEnergy"))
+            local abilObj = findFirstChildByNames(folder, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter", "Ability", "Special" })
+                or findFirstChildByNames(Occupied, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter" })
+                or findFirstChildByNames(myState, { "AbilityEnergy" })
             syncAbilityWatcher(Config.InfiniteAbility and abilObj or nil)
         end
         if folder then
@@ -3759,7 +3992,7 @@ function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
             and cachedOppHrp
             or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
         if not oppHrp or not oppHrp.Parent then return false end
-        local dist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+        local dist = getHorizontalDistance(myHrp.Position, oppHrp.Position, myHrp.CFrame)
         local rimTol = DashState.FEINT_RIM_TOLERANCE_STUDS or 0.35
         if dist > (Config.AutoDodgeDistance + rimTol) then
             return false
@@ -3767,8 +4000,21 @@ function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
     end
 
     if not (canCounterNow() or DashState.canCounterFeintNow()) then
+        -- If momentarily stunned/hitstunned from a previous hit, hand off for 0ms instant counter the moment stun clears
+        local stunnedNow = (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
+            or (DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true)
+            or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
+            or (cachedDashingObj and cachedDashingObj.Parent and cachedDashingObj.Value == true)
+        if stunnedNow then
+            DashState.pendingFeintCounter = {
+                attackerCharacter = attackerCharacter,
+                detectedAt = now,
+                expireAt = now + (DashState.FEINT_STUN_GRACE_SEC or 0.18),
+            }
+        end
         return false
     end
+    DashState.pendingFeintCounter = nil
     if fireM1Punch() ~= false then
         DashState.lastFeintCounterClk = now
         DashState.statCounters = (DashState.statCounters or 0) + 1
@@ -4046,7 +4292,7 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
             if Config.AntiFeint and (nowClk - (DashState.lastFeintCounterClk or 0)) >= (DashState.FEINT_COUNTER_GAP_SEC or 0.25) then
                 local oppHrpChk = cachedOppHrp or attackerCharacter:FindFirstChild("HumanoidRootPart")
                 local inRangeChk = (not Config.EnforceDistance)
-                    or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position) <= Config.AutoDodgeDistance)
+                    or (myHrp and oppHrpChk and getHorizontalDistance(myHrp.Position, oppHrpChk.Position, myHrp.CFrame) <= Config.AutoDodgeDistance)
                 if inRangeChk and canCounterNow() and fireM1Punch() ~= false then
                     DashState.lastFeintCounterClk = nowClk
                     DashState.statCounters = (DashState.statCounters or 0) + 1
@@ -4096,7 +4342,7 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
         or (attackerCharacter and attackerCharacter:FindFirstChild("HumanoidRootPart"))
     if not oppHrp or not oppHrp.Parent then return end
 
-    local nowDist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+    local nowDist = getHorizontalDistance(myHrp.Position, oppHrp.Position, myHrp.CFrame)
     if Config.EnforceDistance and nowDist > Config.AutoDodgeDistance then
         return
     end
@@ -4106,14 +4352,14 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
         local mag = math.sqrt(toMeX * toMeX + toMeZ * toMeZ)
         if mag >= 0.05 then
             local dirX, dirZ = toMeX / mag, toMeZ / mag
-            -- Rim facing guard: ignore off-angle/sideways whiffs on the edge of the circle
+            -- Box edge facing guard: only skip if opponent is turned away (>90 deg on rim, or facing completely away)
             if oppHrp.CFrame and oppHrp.CFrame.LookVector and oppHrp.CFrame.LookVector.X then
                 local look = oppHrp.CFrame.LookVector
                 local lookMag = math.sqrt(look.X * look.X + look.Z * look.Z)
                 if lookMag >= 0.05 then
                     local facingDot = (look.X * dirX + look.Z * dirZ) / lookMag
                     local onRim = Config.EnforceDistance and nowDist >= math.max(0, Config.AutoDodgeDistance - 1.5)
-                    if (onRim and facingDot < 0.25) or facingDot < -0.25 then
+                    if (onRim and facingDot < 0.0) or facingDot < -0.25 then
                         return
                     end
                 end
@@ -4124,7 +4370,7 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
                 if approachSpeed < -2.8 and (nowDist - startDist) > 0.45 then
                     return
                 end
-                -- On the outer rim of the circle, abort if opponent is pulling back/spacing rather than committing
+                -- On the outer edge of the box, abort if opponent is pulling back/spacing rather than committing
                 if Config.EnforceDistance and nowDist >= math.max(0, Config.AutoDodgeDistance - 0.55)
                     and (approachSpeed < -0.8 or (nowDist - startDist) > 0.20)
                 then
@@ -4135,9 +4381,30 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     end
     local coolingDown = DashState and (nowClk - DashState.lastDashClk) < DashState.DASH_COOLDOWN_SEC
     if coolingDown or not canExecuteDodge() then
+        -- Hold active attack for 0ms instant dispatch the moment prior hitstun/dash clears (capped strictly by expireAt)
+        local graceDeadline = expireAt or (nowClk + ((DashState and DashState.DODGE_STUN_GRACE_SEC) or 0.20))
+        if nowClk < graceDeadline then
+            if DashState then
+                DashState.pendingDodge = {
+                    token = token,
+                    attackerCharacter = attackerCharacter,
+                    scheduledAt = scheduledAt,
+                    startDist = startDist,
+                    watchSeq = watchSeq,
+                    expireAt = graceDeadline,
+                }
+            end
+            local pollSec = (DashState and DashState.DODGE_STUN_POLL_SEC) or 0.02
+            local retryDelay = math.min(pollSec, graceDeadline - nowClk)
+            activeDodgeThread = Session:Delay(retryDelay, executeScheduledDodge,
+                token, attackerCharacter, scheduledAt, startDist, watchSeq, graceDeadline)
+        elseif DashState then
+            DashState.pendingDodge = nil
+        end
         return
     end
 
+    if DashState then DashState.pendingDodge = nil end
     dodgeGeneration = dodgeGeneration + 1
     if DashState then
         DashState.lastDispatchedToken = token
@@ -4148,12 +4415,40 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     end
 end
 
+function DashState.flushPendingCombatOnReady()
+    if not isCombatActive() then return end
+    local now = os.clock()
+    local pf = DashState.pendingFeintCounter
+    if pf then
+        DashState.pendingFeintCounter = nil
+        if now <= pf.expireAt and pf.attackerCharacter == cachedOpponent and pf.attackerCharacter.Parent
+            and (DashState.lastHitClk or 0) <= pf.detectedAt
+        then
+            if DashState.dispatchFeintCounter and DashState.dispatchFeintCounter(pf.attackerCharacter, now) then
+                return
+            end
+        end
+    end
+    local pd = DashState.pendingDodge
+    if pd then
+        DashState.pendingDodge = nil
+        if pd.token == dodgeGeneration and now <= pd.expireAt then
+            if activeDodgeThread then
+                Session:Cancel(activeDodgeThread)
+                activeDodgeThread = nil
+            end
+            executeScheduledDodge(pd.token, pd.attackerCharacter, pd.scheduledAt, pd.startDist, pd.watchSeq, pd.expireAt)
+        end
+    end
+end
+
 local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
     cancelPendingDodge()
     local token = dodgeGeneration
     local now = os.clock()
+    local grace = (DashState and DashState.DODGE_STUN_GRACE_SEC) or 0.20
     activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge,
-        token, attackerCharacter, scheduledAt or now, startDist, watchSeq, now + delaySec + 0.12)
+        token, attackerCharacter, scheduledAt or now, startDist, watchSeq, now + delaySec + grace)
 end
 
 local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
@@ -4221,9 +4516,6 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 or not Config.AutoDodge or not isCombatActive()
                 or (DashState and DashState.isUltSuppressed and DashState.isUltSuppressed())
                 or (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
-                or (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
-                or (DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true)
-                or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
                 or not attackerCharacter.Parent
                 or isOpponentInterrupted(oppOccupied)
             then
@@ -4293,7 +4585,9 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
+                    local grace = (DashState and DashState.DODGE_STUN_GRACE_SEC) or 0.20
+                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq,
+                        startTime + normalDelaySec + grace)
                     return
                 end
             end
@@ -4319,12 +4613,30 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
         local releaseNow = os.clock()
+        local grace = (DashState and DashState.DODGE_STUN_GRACE_SEC) or 0.20
         activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge,
-            token, attackerCharacter, watchScheduledAt, startDist, watchSeq, releaseNow + releaseWait + 0.12)
+            token, attackerCharacter, watchScheduledAt, startDist, watchSeq, releaseNow + releaseWait + grace)
     end)
 end
 
 local function bindAttackListener()
+    if UseSpecial and UseSpecial.Event then
+        trackConn("SpecialAbilityUsed", UseSpecial.Event:Connect(function()
+            if not isRunning or not Config.InfiniteAbility then return end
+            local abilInst = AbilityState and AbilityState.watchInst
+            if not abilInst or not abilInst.Parent then
+                abilInst = findFirstChildByNames(CharacterData, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter", "Ability", "Special" })
+                    or findFirstChildByNames(Occupied, { "AbilityEnergy", "SpecialEnergy", "AbilityMeter" })
+                    or findFirstChildByNames(myState, { "AbilityEnergy" })
+                if abilInst then syncAbilityWatcher(abilInst) end
+            end
+            if abilInst and abilInst.Parent then
+                AbilityState.loopStopped = false
+                AbilityState.bounceCount = 0
+                scheduleAbilityRefill(abilInst, AbilityState.AFTER_USE_SEC, false)
+            end
+        end))
+    end
     if TryPunch and TryPunch.Event then
         trackConn("MobileTryPunch", TryPunch.Event:Connect(function()
             if not isCombatActive() or not Config.PerfectPunch then return end
@@ -4459,9 +4771,9 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
     end
     if not oppHrp then return end
 
-    -- Horizontal (XZ) distance matches the 2D floor range circle 1:1.
-    -- Always track Ult Safe and feint transitions even when Packet #1 starts outside the circle edge.
-    local currentDistance = getHorizontalDistance(myHrp.Position, oppHrp.Position)
+    -- Horizontal Square Box (Chebyshev XZ) distance matches the 3D floor square 1:1 (accurate on sides & corners).
+    -- Always track Ult Safe and feint transitions even when Packet #1 starts outside the box edge.
+    local currentDistance = getHorizontalDistance(myHrp.Position, oppHrp.Position, myHrp.CFrame)
     local pktNow = os.clock()
 
     -- Ult Safe Guard: pause dodge/counter during our own Ult or against Enemy White Ash Counter-Ult
@@ -4590,15 +4902,16 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
-    -- Priority 3: Auto Dodge Gate (no deferred recovery retries if stunned/dashing/low stamina)
-    if not Config.AutoDodge or not inCombatRange or not canExecuteDodge() then
+    -- Priority 3: Auto Dodge Gate (always schedule during prior hitstun so post-hit Heavy M2 dodges right on time)
+    if not Config.AutoDodge or not inCombatRange then
         return
     end
 
     local baseDelay = isUltimate and Config.UltDelay or (isHeavy and Config.M2Delay or Config.M1Delay)
     local effDelay = getEffectiveDelay(baseDelay, isHeavyAttack)
-    -- Edge-of-circle feint verification cushion: at the rim of the floor ring, give feint signals a brief window before dodging
-    if Config.AntiFeint and Config.EnforceDistance and not isUltimate and DashState then
+    -- Edge-of-box feint verification cushion (skipped right after taking a hit so post-hit Heavy dodge has zero extra delay)
+    local recentlyHit = DashState and (DashState.lastHitClk or 0) > 0 and (pktNow - DashState.lastHitClk) < 0.65
+    if Config.AntiFeint and Config.EnforceDistance and not isUltimate and not recentlyHit and DashState then
         local edgeBand = DashState.EDGE_BAND_STUDS or 1.25
         if currentDistance >= math.max(0, Config.AutoDodgeDistance - edgeBand) then
             local edgeCushion = isHeavyAttack
