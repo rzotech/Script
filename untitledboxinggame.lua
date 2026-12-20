@@ -411,8 +411,6 @@ local DashState = {
     lastAtkChar = nil,
     lastAtkLanded = false,
     oppAttackDroppedClk = 0,
-    feintCounterThread = nil,
-    feintCounterGen = 0,
     oppMonitorScope = nil,
     oppMonitorChar = nil,
     -- Local hitstun / health drop tracking
@@ -446,12 +444,8 @@ local DashState = {
     m1ActiveGamepads = {},
     m1HookedButtons = setmetatable({}, { __mode = "k" }),
     -- Timing constants stored here to keep initialize() register count well below 200
-    DODGE_RECOVERY_WINDOW_SEC = 0.20,
-    DODGE_RETRY_INTERVAL_SEC = 0.02,
     POST_FEINT_LOCKOUT_SEC = 0.34,
     FEINT_COUNTER_GAP_SEC = 0.25,
-    FEINT_COUNTER_RETRY_WINDOW_SEC = 0.24,
-    FEINT_COUNTER_RETRY_INTERVAL_SEC = 0.02,
     FEINT_M1_LOCKOUT_SEC = 0.10,
     FEINT_M2_TO_M1_SEC = 0.65,
     FEINT_M1_TO_M2_SEC = 0.42,
@@ -473,10 +467,6 @@ local DashState = {
     MIN_M2_EFFECTIVE_DELAY = 0.20,
 }
 Session:Add(function()
-    if DashState.feintCounterThread then
-        Session:Cancel(DashState.feintCounterThread)
-        DashState.feintCounterThread = nil
-    end
     if DashState.oppMonitorScope then
         pcall(function() DashState.oppMonitorScope:Destroy() end)
         DashState.oppMonitorScope = nil
@@ -1731,7 +1721,6 @@ end
 
 function DashState.pauseCombat()
     cancelPendingDodge()
-    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
     stopPerfectPunchChain()
     isHoldingM2 = false
     activeSpoofVector = nil
@@ -1813,17 +1802,10 @@ local function canPerfectPunchNow()
     return true
 end
 
-local function tryChainPunch(isRecoveryEdge)
+local function tryChainPunch()
     if not canPerfectPunchNow() then return end
     local userDelaySec = math.clamp(Config.PerfectPunchDelayMs, 0, 1.0) / 1000
     local now = os.clock()
-    if isRecoveryEdge == true then
-        if userDelaySec > 0 and (now - lastSpamClock) < userDelaySec then return end
-        lastSpamClock = now
-        fireM1Punch()
-        return
-    end
-
     local attackingNow = cachedAttackingObj and cachedAttackingObj.Parent and cachedAttackingObj.Value == true
     local idleMin = (DashState and DashState.CHAIN_IDLE_MIN_SEC) or 0.042
     local swingBuf = (DashState and DashState.CHAIN_SWING_BUF_SEC) or 0.075
@@ -1856,7 +1838,7 @@ local function startPerfectPunchLoop()
             if gen ~= punchLoopGeneration or not isHoldingM1 or not Config.PerfectPunch then
                 break
             end
-            tryChainPunch(false)
+            tryChainPunch()
         end
     end)
 end
@@ -1880,7 +1862,6 @@ local function refreshOpponentCache()
     if locked and not locked.Parent then locked = nil end
     if locked ~= cachedOpponent then
         cancelPendingDodge()
-        if DashState and DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
         stopPerfectPunchChain()
         activeSpoofVector = nil
         cachedOppStyleLower = ""
@@ -2082,7 +2063,6 @@ function DashState.detectAttackHand(oppChar): string?
 end
 
 function DashState.reset()
-    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
     if DashState.bindOpponentMonitor then DashState.bindOpponentMonitor(nil) end
     DashState.lastDashClk = 0
     DashState.lastHitClk = 0
@@ -2187,7 +2167,7 @@ function DashState.onLocalHit()
     DashState.oppAttackDroppedClk = 0
     DashState.attackSeq = (DashState.attackSeq or 0) + 1
     cancelPendingDodge()
-    if DashState.cancelFeintCounter then DashState.cancelFeintCounter() end
+    if stopPerfectPunchChain then stopPerfectPunchChain() end
 end
 
 function DashState.onLocalStun()
@@ -2841,7 +2821,7 @@ addSlider(DelaysForm, "M1 Dodge Delay", "Light attack dodge compensation (second
 addSlider(DelaysForm, "M2 Dodge Delay", "Base heavy attack windup delay (seconds).", 0.10, 1.00, 0.01, "%.2fs", "M2Delay")
 addSlider(DelaysForm, "Held Heavy Release", "Delay after charged M2 (Slugger) release (seconds).", 0.04, 0.40, 0.01, "%.2fs", "HeavyReleaseDelay")
 addSlider(DelaysForm, "Ultimate Dodge Delay", "Ultimate startup dodge delay (seconds).", 0.05, 0.60, 0.01, "%.2fs", "UltDelay")
-addSlider(DelaysForm, "M1 Recovery Delay", "Minimum gap for recovery-triggered M1 attempts (0.0 - 1.0 ms).", 0.0, 1.0, 0.1, "%.1fms", "PerfectPunchDelayMs")
+addSlider(DelaysForm, "Spam M1 Delay", "Interval between spammed M1 punches (0.0 - 1.0 ms).", 0.0, 1.0, 0.1, "%.1fms", "PerfectPunchDelayMs")
 
 local PresetsForm = TimingTab:PageSection({
     Title = "Combat Presets",
@@ -3201,8 +3181,6 @@ local function bindPlayerState(stateFolder)
                                     DashState.tryStartMobileM1Hold()
                                 end
                             end
-                        elseif isHoldingM1 and Config.PerfectPunch then
-                            values:Defer(tryChainPunch, true)
                         end
                     end)
                 end
@@ -3426,7 +3404,7 @@ do
         if not isHoldingM1 then
             isHoldingM1 = true
             lastSpamClock = 0
-            tryChainPunch(true)
+            tryChainPunch()
             startPerfectPunchLoop()
         end
     end
@@ -3434,12 +3412,11 @@ do
     local function armHoldToSpam(touchObj, gpObj, waitSec, mouseHold)
         if not isCombatActive() or not Config.PerfectPunch or isHoldingM1 then return end
         local now = os.clock()
-        if isHoldingM2 then return end
+        if isHoldingM2 or (now - lastManualM2Clock) < DashState.LOCAL_M2_LOCKOUT_SEC then return end
         if DashState.m1HoldArmThread and DashState.m1ArmTouch == touchObj
             and DashState.m1ArmGamepad == gpObj and DashState.m1ArmMouse == (mouseHold == true)
         then return end
-        local delaySec = math.max(tonumber(waitSec) or DashState.HOLD_TO_SPAM_SEC,
-            lastManualM2Clock + DashState.LOCAL_M2_LOCKOUT_SEC - now)
+        local delaySec = tonumber(waitSec) or DashState.HOLD_TO_SPAM_SEC
         if delaySec <= 0 then
             DashState.cancelM1HoldArm()
             activateM1HoldNow(touchObj, gpObj, mouseHold)
@@ -3459,10 +3436,6 @@ do
                     return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
                 end)
                 if okDown and not down then return end
-            end
-            if os.clock() < lastManualM2Clock + DashState.LOCAL_M2_LOCKOUT_SEC then
-                armHoldToSpam(touchObj, gpObj, 0, mouseHold)
-                return
             end
             activateM1HoldNow(touchObj, gpObj, mouseHold)
         end)
@@ -3566,8 +3539,7 @@ do
 
     local function releaseTouch(input)
         DashState.m1ActiveTouches[input] = nil
-        local releasedHeavy = DashState.m1HeavyTouch == input
-        if releasedHeavy then
+        if DashState.m1HeavyTouch == input then
             DashState.m1HeavyTouch = nil
             isHoldingM2 = false
         end
@@ -3576,7 +3548,6 @@ do
         elseif DashState.m1HoldArmThread and DashState.m1ArmTouch == input then
             DashState.cancelM1HoldArm()
         end
-        if releasedHeavy then DashState.tryStartMobileM1Hold(nil, true) end
     end
 
     local function isGamepad(ut)
@@ -3641,7 +3612,6 @@ do
             stopPerfectPunchChain()
         elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
             isHoldingM2 = false
-            DashState.tryStartMobileM1Hold(nil, true)
         elseif isGamepad(input.UserInputType) then
             DashState.m1ActiveGamepads[input] = nil
             if DashState.m1HeldGamepad == input then
@@ -3753,14 +3723,6 @@ function DashState.isFeinting(attackerChar, oppOccupied, oppState)
     return false
 end
 
-function DashState.cancelFeintCounter()
-    DashState.feintCounterGen = (DashState.feintCounterGen or 0) + 1
-    if DashState.feintCounterThread then
-        Session:Cancel(DashState.feintCounterThread)
-        DashState.feintCounterThread = nil
-    end
-end
-
 function DashState.canCounterFeintNow()
     if not isCombatActive() or isCharacterBusy() then return false end
     if DashState.isUltSuppressed and DashState.isUltSuppressed() then return false end
@@ -3787,8 +3749,7 @@ function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
         return false
     end
 
-    local function isInFeintRange()
-        if not Config.EnforceDistance then return true end
+    if Config.EnforceDistance then
         if not myHrp or not myHrp.Parent then
             myChar = LocalPlayer.Character
             myHrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
@@ -3800,47 +3761,19 @@ function DashState.dispatchFeintCounter(attackerCharacter, detectedAt)
         if not oppHrp or not oppHrp.Parent then return false end
         local dist = getHorizontalDistance(myHrp.Position, oppHrp.Position)
         local rimTol = DashState.FEINT_RIM_TOLERANCE_STUDS or 0.35
-        return dist <= (Config.AutoDodgeDistance + rimTol)
+        if dist > (Config.AutoDodgeDistance + rimTol) then
+            return false
+        end
     end
 
-    local function tryFireNow(fireNow)
-        if not isInFeintRange() then return false end
-        if not (canCounterNow() or DashState.canCounterFeintNow()) then return false end
-        if fireM1Punch() ~= false then
-            DashState.lastFeintCounterClk = fireNow
-            DashState.statCounters = (DashState.statCounters or 0) + 1
-            return true
-        end
+    if not (canCounterNow() or DashState.canCounterFeintNow()) then
         return false
     end
-
-    DashState.cancelFeintCounter()
-    if tryFireNow(now) then
+    if fireM1Punch() ~= false then
+        DashState.lastFeintCounterClk = now
+        DashState.statCounters = (DashState.statCounters or 0) + 1
         return true
     end
-
-    local retryWindow = DashState.FEINT_COUNTER_RETRY_WINDOW_SEC or 0.24
-    local retryStep = DashState.FEINT_COUNTER_RETRY_INTERVAL_SEC or 0.02
-    local deadline = now + retryWindow
-    local gen = DashState.feintCounterGen
-    local function retryAttempt()
-        DashState.feintCounterThread = nil
-        if gen ~= DashState.feintCounterGen then return end
-        if not Config.AntiFeint or not isCombatActive() then return end
-        if not cachedOpponent or cachedOpponent ~= attackerCharacter or not attackerCharacter.Parent then return end
-        if DashState.isUltSuppressed and DashState.isUltSuppressed() then return end
-        if DashState.lastHitClk and DashState.lastHitClk > now then return end
-        local curNow = os.clock()
-        if curNow > deadline then return end
-        if (curNow - (DashState.lastFeintCounterClk or 0)) < gapSec then return end
-        if tryFireNow(curNow) then
-            return
-        end
-        if curNow < deadline then
-            DashState.feintCounterThread = Session:Delay(math.min(retryStep, deadline - curNow), retryAttempt)
-        end
-    end
-    DashState.feintCounterThread = Session:Delay(retryStep, retryAttempt)
     return false
 end
 
@@ -4078,7 +4011,7 @@ function DashState.classifyFeintTransition(attackerChar, isHeavy, isUltimate, op
     return false, false
 end
 
-local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq, retryUntil)
+local function executeScheduledDodge(token, attackerCharacter, scheduledAt, startDist, watchSeq, expireAt)
     if token ~= dodgeGeneration then return end
     activeDodgeThread = nil
     if DashState and token == DashState.lastDispatchedToken then return end
@@ -4090,8 +4023,7 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
         return
     end
     local nowClk = os.clock()
-    local retryDeadline = retryUntil or (nowClk + DashState.DODGE_RECOVERY_WINDOW_SEC)
-    if nowClk > retryDeadline then return end
+    if type(expireAt) == "number" and nowClk > expireAt then return end
     if DashState and DashState.lastFeintChar == attackerCharacter and DashState.lastFeintClk > 0
         and (nowClk - DashState.lastFeintClk) < DashState.POST_FEINT_LOCKOUT_SEC
     then
@@ -4203,12 +4135,6 @@ local function executeScheduledDodge(token, attackerCharacter, scheduledAt, star
     end
     local coolingDown = DashState and (nowClk - DashState.lastDashClk) < DashState.DASH_COOLDOWN_SEC
     if coolingDown or not canExecuteDodge() then
-        -- Keep the same attack and deadline while a temporary local state clears.
-        if nowClk < retryDeadline then
-            local retryDelay = math.min(DashState.DODGE_RETRY_INTERVAL_SEC, retryDeadline - nowClk)
-            activeDodgeThread = Session:Delay(retryDelay, executeScheduledDodge,
-                token, attackerCharacter, scheduledAt, startDist, watchSeq, retryDeadline)
-        end
         return
     end
 
@@ -4226,9 +4152,8 @@ local function scheduleDodge(delaySec, attackerCharacter, scheduledAt, startDist
     cancelPendingDodge()
     local token = dodgeGeneration
     local now = os.clock()
-    local retryUntil = now + delaySec + DashState.DODGE_RECOVERY_WINDOW_SEC
     activeDodgeThread = Session:Delay(delaySec, executeScheduledDodge,
-        token, attackerCharacter, scheduledAt or now, startDist, watchSeq, retryUntil)
+        token, attackerCharacter, scheduledAt or now, startDist, watchSeq, now + delaySec + 0.12)
 end
 
 local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, scheduledAt, startDist, watchSeq)
@@ -4296,6 +4221,9 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 or not Config.AutoDodge or not isCombatActive()
                 or (DashState and DashState.isUltSuppressed and DashState.isUltSuppressed())
                 or (DashState and (DashState.lastFeintClk >= watchScheduledAt or DashState.lastHitClk > watchScheduledAt))
+                or (cachedStunnedObj and cachedStunnedObj.Parent and cachedStunnedObj.Value == true)
+                or (DashState and DashState.hitstunObj and DashState.hitstunObj.Parent and DashState.hitstunObj.Value == true)
+                or (cachedRagdollObj and cachedRagdollObj.Parent and cachedRagdollObj.Value == true)
                 or not attackerCharacter.Parent
                 or isOpponentInterrupted(oppOccupied)
             then
@@ -4365,8 +4293,7 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
                 if elapsed >= normalDelaySec then
                     -- Standard unheld heavy timing reached
                     cleanupHeavyAnimConn()
-                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq,
-                        startTime + normalDelaySec + DashState.DODGE_RECOVERY_WINDOW_SEC)
+                    executeScheduledDodge(token, attackerCharacter, watchScheduledAt, startDist, watchSeq)
                     return
                 end
             end
@@ -4391,9 +4318,9 @@ local function scheduleHeldHeavyWatch(normalDelaySec, attackerCharacter, schedul
 
         flashAttackTelegraph(COLOR_TELEGRAPH_M2, 0.35)
         local releaseWait = math.max(0.03, Config.HeavyReleaseDelay - getAdaptiveOffsetSec())
+        local releaseNow = os.clock()
         activeDodgeThread = Session:Delay(releaseWait, executeScheduledDodge,
-            token, attackerCharacter, watchScheduledAt, startDist, watchSeq,
-            os.clock() + releaseWait + DashState.DODGE_RECOVERY_WINDOW_SEC)
+            token, attackerCharacter, watchScheduledAt, startDist, watchSeq, releaseNow + releaseWait + 0.12)
     end)
 end
 
@@ -4663,8 +4590,8 @@ trackConn("ReplicateAttack", ReplicateTryAttack.OnClientEvent:Connect(function(p
         flashAttackTelegraph(COLOR_TELEGRAPH_M1, 0.28)
     end
 
-    -- Readiness is checked at dispatch so recovery does not discard a new attack.
-    if not Config.AutoDodge or not inCombatRange then
+    -- Priority 3: Auto Dodge Gate (no deferred recovery retries if stunned/dashing/low stamina)
+    if not Config.AutoDodge or not inCombatRange or not canExecuteDodge() then
         return
     end
 
